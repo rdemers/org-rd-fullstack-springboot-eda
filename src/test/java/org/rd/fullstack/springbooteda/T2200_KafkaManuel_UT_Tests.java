@@ -62,9 +62,6 @@ public class T2200_KafkaManuel_UT_Tests {
     @Autowired
     private SmartLifecycleSrv smartLifecycleService;
 
-    private AtomicBoolean bSuccess;
-    private AtomicInteger messageCount;
-
     @Test
     @Order(1)
     public void kafkaSandboxTopicsDemoTest() {
@@ -157,13 +154,13 @@ public class T2200_KafkaManuel_UT_Tests {
         // Create a topic.
         kafkaSandbox.addTopic(CST_TOPIC_NAME, 10, (short) 1);
 
-        bSuccess = new AtomicBoolean(false);
+        AtomicBoolean bSuccess = new AtomicBoolean(false);
         kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, (record, ack) -> {
 
             if (!smartLifecycleService.isRunning()) 
                 return;
 
-            logger.info("Received message: {}.", record.value());
+            logger.info("T2200 - Received message: {}.", record.value());
             ack.acknowledge();
             bSuccess.set(true);
         });
@@ -185,13 +182,13 @@ public class T2200_KafkaManuel_UT_Tests {
         // Create topics.
         kafkaSandbox.addTopic(CST_TOPIC_NAME, 10, (short) 1);
 
-        bSuccess = new AtomicBoolean(false);
+        AtomicBoolean bSuccess = new AtomicBoolean(false);
         kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, (record, ack) -> {
 
             if (!smartLifecycleService.isRunning()) 
                 return;
 
-            logger.info("Received message: {}.", record.value());
+            logger.info("T2200 - Received message: {}.", record.value());
             ack.acknowledge();
             bSuccess.set(true);
         });
@@ -206,59 +203,64 @@ public class T2200_KafkaManuel_UT_Tests {
     
     @Test
     @Order(6)
-    @Disabled("Disabled until completed.")
     public void kafkaSandboxShareContainerListenerDemoTest() {
         assertTrue(kafkaSandbox.isStarted());
         final String CST_TOPIC_NAME = "T2200-topic-10";
+        final String CST_GROUP_ID   = "T2200-share-group-10";
 
         // Create topics.
-        kafkaSandbox.addTopic(CST_TOPIC_NAME,
-            CST_TOPIC_NAME + KafkaConstants.CST_TOPIC_DLT_POSTFIX,10, (short) 1);
-        kafkaSandbox.configureShareGroupOffsetReset(CST_TOPIC_NAME); 
+        kafkaSandbox.addTopic(CST_TOPIC_NAME, CST_TOPIC_NAME + KafkaConstants.CST_TOPIC_DLT_POSTFIX,10, (short) 1);
+        kafkaSandbox.configureShareGroupOffsetReset(CST_GROUP_ID); 
 
-        messageCount = new AtomicInteger(0);
-        kafkaSandbox.setupShareMessageListener(CST_TOPIC_NAME, (record, ack, consumer) -> {
-
-            logger.info("Message : [offset={}, partition={}, thread={}, clientInstanceId={}, topics={}]",
-                    record.offset(),
-                    record.partition(),
-                    Thread.currentThread().getName(),
-                    consumer.clientInstanceId(Duration.ofSeconds(1)),
-                    consumer.subscription()
-            );
+        AtomicInteger messageCount = new AtomicInteger(0);
+        kafkaSandbox.setupShareMessageListener(CST_TOPIC_NAME, CST_GROUP_ID, (record, ack, consumer) -> {
  
             messageCount.incrementAndGet();
             String value = (String) record.value();
 
             if (value.startsWith("ACK")) {
-                logger.info("ACK - offset={}", record.offset());
+                logger.info("T2200 - ACK - offset={}", record.offset());
                 ack.acknowledge(); // Acknowledge the message, no further delivery.
             } else if (value.startsWith("RELEASE")) {
-                logger.warn("NACK / RETRY - offset={}", record.offset());
+                logger.warn("T2200 - NACK / RETRY - offset={}", record.offset());
                 ack.release(); // Release the message, it will be redelivered to the same 
                                // or another consumer in the group.
             } else if (value.startsWith("REJECT")) {
-                logger.error("FINAL / DLT - offset={}", record.offset());
-                ack.reject(); // Reject the message, 
-                              // it will be sent to the DLT (Dead Letter Topic) if configured, 
-                              // otherwise it will be discarded.
+                logger.error("T2200 - FINAL / DLT - offset={}", record.offset());
+
+                // In `ShareAckMode.MANUAL` mode, the callback handles the acknowledgment itself without 
+                // throwing an exception to the recoverer and calls `publishToDlt` is needed before `ack.reject()`.
+                kafkaSandbox.publishToDlt(CST_TOPIC_NAME, record, null);
+                ack.reject(); // Reject the message. This is a permanent rejection.
             } else if (value.startsWith("RENEW")) {
-                logger.info("RENEW - offset={}", record.offset());
+                logger.info("T2200 - RENEW - offset={}", record.offset());
                 ack.renew(); // Renew the lock on the message, preventing it from being 
                              // redelivered to another consumer in the group.
-            } else {
-                logger.error("Unexpected message - offset={}", record.offset());
-                ack.reject(); // See previous comment about DLT. This is a permanent rejection.
+            } else { // See previous comment about reject.
+                logger.error("T2200 - Unexpected message - offset={}", record.offset());
+                kafkaSandbox.publishToDlt(CST_TOPIC_NAME, record, null);
+                ack.reject();  
             }
         });
 
+        String[] payloads = { "ACK:1001", "RELEASE:1002", "REJECT:1003", "RENEW:1004" };
         KafkaTemplate<String, String> kafkaTemplate = kafkaSandbox.getKafkaTemplate(CST_TOPIC_NAME);
-        kafkaTemplate.send(CST_TOPIC_NAME, "ACK:1001");
-        kafkaTemplate.send(CST_TOPIC_NAME, "RELEASE:1002");
-        kafkaTemplate.send(CST_TOPIC_NAME, "REJECT:1003");
-        kafkaTemplate.send(CST_TOPIC_NAME, "RENEW:1004");
+        for (String payload : payloads) {
+            kafkaTemplate.send(CST_TOPIC_NAME, payload).whenComplete((result, ex) -> {
+                if (ex != null) {
+                    logger.error("T2200 - Erreur d'envoi pour {}", payload, ex);
+                    return;
+                }
+                logger.info(
+                    "T2200 - Envoyé {} -> partition={}, offset={}",
+                    payload,
+                    result.getRecordMetadata().partition(),
+                    result.getRecordMetadata().offset()
+                );
+            });
+        }
 
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> messageCount.get() == 4);
-        assertEquals(4, messageCount.get());
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> messageCount.get() >= 4); // Release will be redelivered, 
+        assertTrue(messageCount.get() >= 4);                                                          // so we wait for at least 4 messages to be processed.
     }
 }

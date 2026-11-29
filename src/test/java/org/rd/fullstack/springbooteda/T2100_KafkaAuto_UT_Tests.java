@@ -138,8 +138,9 @@ public class T2100_KafkaAuto_UT_Tests {
         kafkaTemplate.send(CST_TOPIC_NAME_2, "REJECT:1003");
         kafkaTemplate.send(CST_TOPIC_NAME_2, "RENEW:1004");
 
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> state.messageCount().get() == 4);
-        assertEquals(4, state.messageCount().get());
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> state.messageCount().get() >= 4); // Release will be redelivered, 
+        assertTrue(state.messageCount().get() >= 4);                                                           // so we wait for at least 4 messages to be processed.
+        
     }
 
     static class KafkaTestState {

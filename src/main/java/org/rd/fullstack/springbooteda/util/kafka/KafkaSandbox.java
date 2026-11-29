@@ -42,6 +42,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.GroupType;
 import org.apache.kafka.common.Metric;
 import org.apache.kafka.common.MetricName;
@@ -466,7 +467,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
                 ), props
             );
 
-        // *** container.setCommonErrorHandler(getErrorHandler(topicName)); 
+        container.setShareConsumerRecordRecoverer(getShareConsumerRecordHandler(topicName));
         container.setupMessageListener(listener);
         container.setConcurrency(concurrency);
         container.start();
@@ -564,6 +565,34 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
 
     public void unregisterMonitor(ConsumerGroupMonitor monitor) {
         monitorRegistry.remove(monitor);
+    }
+
+    public <K, V> void publishToDlt(String sourceTopic, ConsumerRecord<K, V> record, Throwable cause) {
+        brokerLifecycle.requireStarted();
+        Objects.requireNonNull(sourceTopic, "sourceTopic must not be null.");
+        Objects.requireNonNull(record, "record must not be null.");
+
+        TopicConfig topicCfg = getTopicConfig(sourceTopic);
+        String dltName = topicCfg.dltName();
+        if (dltName == null || dltName.isBlank()) {
+            logger.warn("No DLT configured for topic {}; dropping rejected record at partition {} offset {}.",
+                sourceTopic, record.partition(), record.offset());
+            return;
+        }
+
+        ProducerRecord<K, V> dltRecord = new ProducerRecord<>(dltName, null, record.key(), record.value(), record.headers());
+
+        if (cause != null) {
+            dltRecord.headers().add(
+                KafkaConstants.CST_HEADER_FLINK_DLT_CAUSE,
+                cause.getMessage() != null ? cause.getMessage().getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                                        : cause.getClass().getName().getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            );
+        }
+
+        @SuppressWarnings("unchecked")
+        KafkaTemplate<K, V> dltTemplate = (KafkaTemplate<K, V>) getKafkaTemplate(dltName, false);
+        dltTemplate.send(dltRecord).join();
     }
 
     public void flushDLTForTopic(String sourceTopic) throws Exception {
@@ -720,6 +749,30 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         Objects.requireNonNull(topicName, "Topic name must not be null.");
         final ErrorHandleCacheKey key = new ErrorHandleCacheKey(topicName);
 
+        ShareConsumerRecordRecoverer cached = consumerRecordRecovererCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        ShareConsumerRecordRecoverer recoverer = (record, ex) -> {
+            publishToDlt(topicName, record, ex);
+            return AcknowledgeType.REJECT;
+        };
+
+        ShareConsumerRecordRecoverer previous = consumerRecordRecovererCache.putIfAbsent(key, recoverer);
+        if (previous != null) {
+            throw new IllegalStateException("ShareConsumerRecordRecoverer was already in MAP ???");
+        }
+
+        return recoverer;
+    }
+
+    /* Old way of building a ShareConsumerRecordRecoverer with retry policy. To be completed or deleted in a future release.
+    public synchronized ShareConsumerRecordRecoverer getShareConsumerRecordHandler(String topicName) {
+        brokerLifecycle.requireStarted();
+        Objects.requireNonNull(topicName, "Topic name must not be null.");
+        final ErrorHandleCacheKey key = new ErrorHandleCacheKey(topicName);
+
         // Reuse existing handler.
         ShareConsumerRecordRecoverer handler = consumerRecordRecovererCache.get(key);
         if (handler != null)
@@ -760,7 +813,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             throw new IllegalStateException("ShareConsumerRecordRecoverer was already in MAP ???");
 
         return handler;
-    }
+    } */
 
     @Override
     public String toString() {
