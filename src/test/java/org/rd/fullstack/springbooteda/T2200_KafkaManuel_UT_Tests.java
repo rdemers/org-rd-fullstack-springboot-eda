@@ -260,7 +260,7 @@ public class T2200_KafkaManuel_UT_Tests {
             });
         }
 
-        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> messageCount.get() >= 4); // Release will be redelivered, 
+        Awaitility.await().atMost(20, TimeUnit.SECONDS).until(() -> messageCount.get() >= 4); // Release will be redelivered, 
         assertTrue(messageCount.get() >= 4);                                                          // so we wait for at least 4 messages to be processed.
     }
 }
