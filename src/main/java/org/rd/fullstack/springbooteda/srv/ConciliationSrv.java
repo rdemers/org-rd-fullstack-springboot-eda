@@ -221,8 +221,15 @@ public class ConciliationSrv {
 
     private void checkAndLoadDlt(Set<String> dlt) {
 
-        KafkaConsumer<String, String> consumer = 
-            kafkaSandbox.getConsumer(null, KafkaConstants.CST_TOPIC_KAFKA_REQ);
+        // Dedicated consumer, closed at the end: KafkaConsumer is not thread-safe, and the cached
+        // one (getConsumer) was shared by every concurrent conciliation request.
+        try (KafkaConsumer<String, String> consumer =
+                 kafkaSandbox.createConsumer(null, KafkaConstants.CST_TOPIC_KAFKA_REQ)) {
+            readDlts(consumer, dlt);
+        }
+    }
+
+    private void readDlts(KafkaConsumer<String, String> consumer, Set<String> dlt) {
 
         final List<TopicPartition> partitions = kafkaSandbox.getTopics().stream()
             .filter(topic -> topic.endsWith(KafkaConstants.CST_TOPIC_DLT_POSTFIX))

@@ -16,19 +16,17 @@
 package org.rd.fullstack.springbooteda;
 
 import static org.awaitility.Awaitility.await;
-import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.stream.Stream;
-
-import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -36,19 +34,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.rd.fullstack.springbooteda.config.Application;
+import org.rd.fullstack.springbooteda.config.testsupport.KafkaTestListeners;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.SendResult;
 
 /**
- * Demonstrates that a KafkaSandbox configured as a 
+ * Demonstrates that a KafkaSandbox configured as a
  * replay engine to fix production bugs.
  */
 @SpringBootTest(classes = Application.class)
@@ -60,66 +59,62 @@ public class T2800_KafkaReplay_UT_Tests {
     private static final Logger logger =
         LoggerFactory.getLogger(T2800_KafkaReplay_UT_Tests.class);
 
-    private int CST_NBR_REQUEST_COUNT = 0;
-
-    private static final String CST_TOPIC_REPLAY = "T2800-replay-topic";
-    private static final String CST_TOPIC_GROUP  = "T2800-replay-topic";
+    private static final String CST_TOPIC_REPLAY = KafkaTestListeners.T2800_TOPIC_REPLAY;
     private static final String CST_FILE_REPLAY  = "batch-t2800-replay.trx";
 
     @Autowired
     private KafkaSandbox kafkaSandbox;
 
-    private AtomicInteger requestCount;
+    @Autowired
+    private KafkaListenerEndpointRegistry listenerRegistry;
+
+    @Autowired
+    private KafkaTestListeners listeners;
 
     @Test
     @Order(1)
-    public void simpleFileReplayTest() {
+    public void simpleFileReplayTest() throws Exception {
 
         assertTrue(kafkaSandbox.isStarted());
 
         kafkaSandbox.addTopic(CST_TOPIC_REPLAY, 10, (short) 1);
-        requestCount = new AtomicInteger(0);
+        listeners.t2800ReplayCount().set(0);
+
+        // The listener (see KafkaTestListeners) is started once its topic exists.
+        MessageListenerContainer container = listenerRegistry.getListenerContainer(KafkaTestListeners.T2800_LISTENER_REPLAY);
+        assertNotNull(container);
+        if (!container.isRunning())
+            container.start();
+
         KafkaTemplate<String, String> kafkaTemplate = kafkaSandbox.getKafkaTemplate(CST_TOPIC_REPLAY);
 
-        Path path = null;
+        // Read the file as a stream (works from a directory AND from a jar, unlike getFile()).
+        List<String> messages;
+        try (InputStream in = new ClassPathResource(CST_FILE_REPLAY).getInputStream()) {
+            messages = new String(in.readAllBytes(), StandardCharsets.UTF_8).lines()
+                .filter(line -> !line.isBlank())
+                .toList();
+        }
+        assertTrue(!messages.isEmpty(), "The replay file must not be empty.");
+
         try {
-            ClassPathResource resource = new ClassPathResource(CST_FILE_REPLAY);
-            path = resource.getFile().toPath();
-        } catch (IOException ex) {
-            logger.error("IOException - Error message:", ex);
-            fail(ex);
+            // Send everything, then wait for every send result in the TEST thread
+            // (a fail() inside a whenComplete() callback never fails the test).
+            List<CompletableFuture<SendResult<String, String>>> futures = new ArrayList<>();
+            messages.forEach(message -> futures.add(kafkaTemplate.send(CST_TOPIC_REPLAY, message)));
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(30, TimeUnit.SECONDS);
+
+            final int expected = messages.size();
+            logger.info("Requests count: {}.", expected);
+
+            // Wait until all messages are processed or timeout (">=" so duplicates fail below, not as a timeout).
+            await()
+                .atMost(60, TimeUnit.SECONDS)
+                .until(() -> listeners.t2800ReplayCount().get() >= expected);
+
+            assertEquals(expected, listeners.t2800ReplayCount().get());
+        } finally {
+            container.stop();
         }
-    
-        try (Stream<String> messages = Files.lines(path)) {
-            messages.forEach(message -> {
-                CompletableFuture<SendResult<String, String>> future = 
-                    kafkaTemplate.send(CST_TOPIC_REPLAY, message);
-                    
-                future.whenComplete((result, ex) -> {
-                    if (ex != null) {
-                        logger.error("Template - Error sending message:", ex);
-                        fail(ex);
-                    }
-                });
-                CST_NBR_REQUEST_COUNT++;
-            });
-        } catch (IOException ex) {
-            logger.error("IOException - Error message:", ex);
-            fail(ex);
-        }
-
-        logger.info("Requests count: {}.", CST_NBR_REQUEST_COUNT);
-
-        // Wait until all messages are processed or timeout.
-        await()
-            .atMost(60, TimeUnit.SECONDS)
-            .until(() -> requestCount.get() == CST_NBR_REQUEST_COUNT);
-    }
-
-    @KafkaListener(topics = CST_TOPIC_REPLAY, groupId = CST_TOPIC_GROUP)
-    public void listen(ConsumerRecord<String, String> record, Acknowledgment ack) {
-        logger.info("Received replay message: {}.", record.value());
-        ack.acknowledge();
-        logger.info("records count: {}.", requestCount.incrementAndGet());
     }
 }

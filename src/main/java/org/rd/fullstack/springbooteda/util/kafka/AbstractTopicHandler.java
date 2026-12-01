@@ -17,9 +17,9 @@ package org.rd.fullstack.springbooteda.util.kafka;
 
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.Serializer;
@@ -28,15 +28,17 @@ import org.apache.kafka.common.serialization.StringSerializer;
 
 abstract class AbstractTopicHandler<T extends AbstractTopicHandler<T>> implements TopicHandler<T> {
 
+    // Concurrent map: writes are serialized by addTopics() (synchronized), but reads
+    // (getTopicConfig) happen without the lock, e.g. from listener threads.
     private final Map<String, TopicConfig> topicRegistry;
 
     public AbstractTopicHandler() {
-        this.topicRegistry = new HashMap<>();
+        this.topicRegistry = new ConcurrentHashMap<>();
     }
 
     public AbstractTopicHandler(Map<String, TopicConfig> topicRegistry) {
         Objects.requireNonNull(topicRegistry, "TopicRegistry must not be null.");
-        this.topicRegistry = new HashMap<>(topicRegistry);
+        this.topicRegistry = new ConcurrentHashMap<>(topicRegistry);
     }
 
     public T addTopic(String name) {
@@ -105,35 +107,43 @@ abstract class AbstractTopicHandler<T extends AbstractTopicHandler<T>> implement
         return addTopics(topicConfig);
     }
 
+    /**
+     * Registers the given topics (and their DLT, if any).
+     * <p>
+     * Each topic is processed independently: if the n-th topic fails, the previous ones
+     * remain registered. For a given topic, the registry is left untouched on failure
+     * (all validations are done before any insertion, and a failing {@link #postProcess}
+     * rolls back exactly what was inserted).
+     * <p>
+     * A DLT may be shared by several topics: if the DLT is already registered, it is reused.
+     */
     @SuppressWarnings("unchecked")
     public synchronized T addTopics(TopicConfig... topics) {
         Objects.requireNonNull(topics, "TopicConfig must not be null.");
         Arrays.stream(topics).forEach(topicConfig -> {
+            Objects.requireNonNull(topicConfig, "TopicConfig must not be null.");
             preProcess(topicConfig);
-            TopicConfig existing;
 
-            existing = topicRegistry.putIfAbsent(topicConfig.name(), topicConfig);
-            if (existing != null)
-                throw new IllegalArgumentException(
-                    "The topic already exists: " + topicConfig.name()
-                );
+            final String  name   = topicConfig.name();
+            final String  dlt    = topicConfig.dltName();
+            final boolean hasDlt = !dlt.isBlank();
 
-            if (!topicConfig.dltName().isEmpty()) {
-                TopicConfig dltConfig = buildDltTopicConfig(topicConfig);
-                existing = topicRegistry.putIfAbsent(topicConfig.dltName(), dltConfig);
-                if (existing != null)
-                    throw new IllegalArgumentException(
-                        "The topic already exists: " + topicConfig.dltName()
-                    );
-            }
+            // 1. Validate BEFORE inserting anything, so a failure never leaves a half-registered topic.
+            if (topicRegistry.containsKey(name))
+                throw new IllegalArgumentException("The topic already exists: " + name);
+
+            // 2. Insert the main topic, and the DLT only if it is not already registered (shared DLT).
+            topicRegistry.put(name, topicConfig);
+            final boolean dltInserted =
+                hasDlt && topicRegistry.putIfAbsent(dlt, buildDltTopicConfig(topicConfig)) == null;
+
+            // 3. Synchronize with the broker; roll back exactly what this call inserted on failure.
             try {
                 postProcess(topicConfig);
-            } catch (Exception ex) {
-                // Rollback.
-                topicRegistry.remove(topicConfig.name());
-                if (!topicConfig.dltName().isEmpty())
-                    topicRegistry.remove(topicConfig.dltName());
-
+            } catch (RuntimeException ex) {
+                topicRegistry.remove(name);
+                if (dltInserted)
+                    topicRegistry.remove(dlt);
                 throw ex;
             }
         });

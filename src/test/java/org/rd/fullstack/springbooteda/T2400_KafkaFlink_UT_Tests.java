@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,11 +39,14 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.rd.fullstack.springbooteda.config.Application;
 import org.rd.fullstack.springbooteda.srv.SmartLifecycleSrv;
 import org.rd.fullstack.springbooteda.util.flink.FlinkSandbox;
+import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +56,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.Acknowledgment;
 
 @SpringBootTest(classes = Application.class)
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @DisplayName("Apache Flink demo.")
 public class T2400_KafkaFlink_UT_Tests {
     private static final Logger logger = 
@@ -91,8 +97,8 @@ public class T2400_KafkaFlink_UT_Tests {
         msgCount = new AtomicInteger(0);
         sendExceptions = new ConcurrentLinkedQueue<>();
 
-        // KafkaTemplate et listener output topic.
-        KafkaTemplate<String, String> template = kafkaSandbox.getKafkaTemplate(CST_TOPIC_OUTPUT);
+        // KafkaTemplate (input topic) et listener output topic.
+        KafkaTemplate<String, String> template = kafkaSandbox.getKafkaTemplate(CST_TOPIC_INPUT);
         kafkaSandbox.setupMessageListener(CST_TOPIC_OUTPUT, this::processMessageFlinkOutput);
 
         // Send messages.
@@ -104,7 +110,7 @@ public class T2400_KafkaFlink_UT_Tests {
         KafkaSource<String> kafkaSource = KafkaSource.<String>builder()
                 .setBootstrapServers(ports)
                 .setTopics(List.of(CST_TOPIC_INPUT))
-                .setGroupId(kafkaSandbox.getCfg().uuidID().toString())
+                .setGroupId("T2400-flink-" + UUID.randomUUID()) // Not the sandbox id: it is the default listener group.
                 .setStartingOffsets(OffsetsInitializer.earliest())
                 .setValueOnlyDeserializer(new SimpleStringSchema())
                 .build();
@@ -123,14 +129,16 @@ public class T2400_KafkaFlink_UT_Tests {
 
         // Execute Flink job.
         JobClient client = env.executeAsync("FlinkJVM-Kafka-Pipeline");
-
-        // Wait until all messages are processed or timeout.
-        // 90s (not 40s): the Flink MiniCluster job start-up is timing-sensitive and shares the
-        // embedded broker with the rest of the suite, so it needs headroom under full-suite load.
-        Awaitility.await().atMost(90, TimeUnit.SECONDS).until(() -> msgCount.get() == CST_NBR_MSG);
-
-        // Stop flink.
-        client.cancel().get();
+        try {
+            // Wait until all messages are processed or timeout.
+            // 90s (not 40s): the Flink MiniCluster job start-up is timing-sensitive and shares the
+            // embedded broker with the rest of the suite, so it needs headroom under full-suite load.
+            Awaitility.await().atMost(90, TimeUnit.SECONDS).until(() -> msgCount.get() >= CST_NBR_MSG);
+        } finally {
+            // Always cancel the job: otherwise it keeps running into the next tests.
+            client.cancel().get();
+            kafkaSandbox.removeMessageListener(CST_TOPIC_OUTPUT);
+        }
 
         // Verify that all messages were sent without error.
         assertTrue(sendExceptions.isEmpty(), "Errors during sending: " + sendExceptions);
@@ -177,7 +185,7 @@ public class T2400_KafkaFlink_UT_Tests {
         KafkaSource<String> source = KafkaSource.<String>builder()
                 .setBootstrapServers(kafkaSandbox.getBootstrapServers())
                 .setTopics(CST_TOPIC_INPUT)
-                .setGroupId(kafkaSandbox.getCfg().uuidID().toString())
+                .setGroupId("T2400-flink-" + UUID.randomUUID()) // Not the sandbox id: it is the default listener group.
                 .setStartingOffsets(OffsetsInitializer.earliest())
                 .setValueOnlyDeserializer(new SimpleStringSchema())
                 .build();
@@ -198,14 +206,16 @@ public class T2400_KafkaFlink_UT_Tests {
 
         // Execute Flink job.
         JobClient client = env.executeAsync("T2400-Flink-Pipeline");
-        
-        // Wait until all messages are processed or timeout.
-        // 90s (not 40s): the Flink MiniCluster job start-up is timing-sensitive and shares the
-        // embedded broker with the rest of the suite, so it needs headroom under full-suite load.
-        Awaitility.await().atMost(90, TimeUnit.SECONDS).until(() -> msgCount.get() == CST_NBR_MSG);
-
-        // Cancel job to cleanly exit
-        client.cancel().get();
+        try {
+            // Wait until all messages are processed or timeout.
+            // 90s (not 40s): the Flink MiniCluster job start-up is timing-sensitive and shares the
+            // embedded broker with the rest of the suite, so it needs headroom under full-suite load.
+            Awaitility.await().atMost(90, TimeUnit.SECONDS).until(() -> msgCount.get() >= CST_NBR_MSG);
+        } finally {
+            // Always cancel the job: otherwise it keeps running into the next tests.
+            client.cancel().get();
+            kafkaSandbox.removeMessageListener(CST_TOPIC_OUTPUT);
+        }
 
         // Verify that all messages were sent without error.
         assertTrue(sendExceptions.isEmpty(), "Errors during sending: " + sendExceptions);
@@ -233,8 +243,11 @@ public class T2400_KafkaFlink_UT_Tests {
 
     private void processMessageFlinkOutput(ConsumerRecord<String, String> record, 
                                            Acknowledgment acknowledgment) {
-        if (!smartLifecycleService.isRunning())
+        // Shutting down: NACK so the record is redelivered (a bare return would skip it).
+        if (!smartLifecycleService.isRunning()) {
+            acknowledgment.nack(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
             return;
+        }
 
         logger.info("FLINK OUTPUT - Message received: partition={}, offset={}, value={}",
                 record.partition(), record.offset(), record.value());

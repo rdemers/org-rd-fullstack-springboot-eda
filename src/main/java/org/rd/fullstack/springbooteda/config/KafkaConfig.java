@@ -15,7 +15,6 @@
  */
 package org.rd.fullstack.springbooteda.config;
 
-import org.apache.kafka.clients.consumer.AcknowledgeType;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.springframework.beans.factory.annotation.Value;
@@ -93,9 +92,9 @@ public class KafkaConfig {
             ContainerProperties.ShareAckMode.MANUAL
         );
 
-        factory.setShareConsumerRecordRecoverer((record, ex) -> {
-            return AcknowledgeType.RELEASE;
-        });        
+        // On listener exception: publish to the DLT of the record's own topic, then REJECT
+        // (RELEASE if the DLT publication fails). See KafkaSandbox.getShareConsumerRecordHandler().
+        factory.setShareConsumerRecordRecoverer(shareConsumerRecordHandler());
         return factory;
     }
 
@@ -113,6 +112,8 @@ public class KafkaConfig {
         );
     }
 
+    // Retry policy of CST_TOPIC_KAFKA_REQ; the DLT is resolved per record (record.topic()), so this
+    // factory-wide handler never routes the failures of another topic to APP-Kafka-Requests-dlt.
     @Bean
     DefaultErrorHandler errorHandler() {
         return kafkaSandbox().getErrorHandler(KafkaConstants.CST_TOPIC_KAFKA_REQ);

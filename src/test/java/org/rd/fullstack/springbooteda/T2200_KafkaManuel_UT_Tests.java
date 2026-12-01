@@ -15,15 +15,12 @@
  */
 package org.rd.fullstack.springbooteda;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,7 +29,6 @@ import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.awaitility.Awaitility;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -47,6 +43,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
 
 @SpringBootTest(classes = Application.class)
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
@@ -66,27 +63,21 @@ public class T2200_KafkaManuel_UT_Tests {
     @Order(1)
     public void kafkaSandboxTopicsDemoTest() {
         assertTrue(kafkaSandbox.isStarted());
-        final String CST_TOPIC_NAME_1 = "T2200-topic-1";
-        final String CST_TOPIC_NAME_2 = "T2200-topic-2";
-        final String CST_TOPIC_NAME_3 = "T2200-topic-3";
-        final String CST_TOPIC_NAME_4 = "T2200-topic-4";
-        final String CST_TOPIC_NAME_5 = "T2200-topic-5";
+        final List<String> CST_TOPIC_NAMES = List.of(
+            "T2200-topic-1", "T2200-topic-2", "T2200-topic-3", "T2200-topic-4", "T2200-topic-5");
 
         // Create topics.
-        kafkaSandbox.addTopic(CST_TOPIC_NAME_1, 10, (short) 1);
-        kafkaSandbox.addTopic(CST_TOPIC_NAME_2, 10, (short) 1);
-        kafkaSandbox.addTopic(CST_TOPIC_NAME_3, 10, (short) 1);
-        kafkaSandbox.addTopic(CST_TOPIC_NAME_4, 10, (short) 1);
-        kafkaSandbox.addTopic(CST_TOPIC_NAME_5, 10, (short) 1);
+        CST_TOPIC_NAMES.forEach(name -> kafkaSandbox.addTopic(name, 10, (short) 1));
 
         Set<String> topics = kafkaSandbox.getTopics();
         assertNotNull(topics);
         logger.info(topics.toString());
+        assertTrue(topics.containsAll(CST_TOPIC_NAMES), "All the created topics must exist on the broker.");
     }
 
     @Test
     @Order(2)
-    public void kafkaSandboxProducerDemoTest() {
+    public void kafkaSandboxProducerDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
         final String CST_TOPIC_NAME = "T2200-topic-6";
 
@@ -94,31 +85,26 @@ public class T2200_KafkaManuel_UT_Tests {
         kafkaSandbox.addTopic(CST_TOPIC_NAME, 10, (short) 1);
 
         Producer<String, String> producer = kafkaSandbox.getProducer(CST_TOPIC_NAME);
-        Future<RecordMetadata> future = producer.send(
+        RecordMetadata metadata = producer.send(
             new ProducerRecord<>(
                 CST_TOPIC_NAME,
                 "key1",
                 "Hello Kafka Embedded!"
             )
-        );
+        ).get(10, TimeUnit.SECONDS);
 
-        try {
-            RecordMetadata metadata = future.get();
-            logger.info(
-                "Producer - Message sent to topic {}, partition {}, offset {}.",
-                metadata.topic(),
-                metadata.partition(),
-                metadata.offset()
-            );
-        } catch (ExecutionException | InterruptedException ex) {
-            logger.error("Error sending message:", ex);
-            fail(ex);
-        }
+        logger.info(
+            "Producer - Message sent to topic {}, partition {}, offset {}.",
+            metadata.topic(),
+            metadata.partition(),
+            metadata.offset()
+        );
+        assertTrue(metadata.offset() >= 0);
     }
 
     @Test
     @Order(3)
-    public void kafkaSandboxTemplateDemoTest() {
+    public void kafkaSandboxTemplateDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
         final String CST_TOPIC_NAME = "T2200-topic-7";
 
@@ -128,26 +114,23 @@ public class T2200_KafkaManuel_UT_Tests {
         KafkaTemplate<String, String> template =
             kafkaSandbox.getKafkaTemplate(CST_TOPIC_NAME);
 
-        template
-            .send(CST_TOPIC_NAME, "key1", "Hello Kafka Embedded!")
-            .whenComplete((result, ex) -> {
-                if (ex != null) {
-                    logger.error("Error sending message:", ex);
-                    fail(ex);
-                }
+        // Wait for the result in the TEST thread: a fail() inside whenComplete() runs in a
+        // producer thread (the error is swallowed) and the test could even end before the send.
+        SendResult<String, String> result =
+            template.send(CST_TOPIC_NAME, "key1", "Hello Kafka Embedded!").get(10, TimeUnit.SECONDS);
 
-                logger.info(
-                    "Message sent to topic {}, partition {}, offset {}.",
-                    result.getRecordMetadata().topic(),
-                    result.getRecordMetadata().partition(),
-                    result.getRecordMetadata().offset()
-                );
-            });
+        logger.info(
+            "Message sent to topic {}, partition {}, offset {}.",
+            result.getRecordMetadata().topic(),
+            result.getRecordMetadata().partition(),
+            result.getRecordMetadata().offset()
+        );
+        assertTrue(result.getRecordMetadata().offset() >= 0);
     }
 
     @Test
     @Order(4)
-    public void kafkaSandboxMessageListenerDemoTest() {
+    public void kafkaSandboxMessageListenerDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
         final String CST_TOPIC_NAME = "T2200-topic-8";
 
@@ -157,25 +140,32 @@ public class T2200_KafkaManuel_UT_Tests {
         AtomicBoolean bSuccess = new AtomicBoolean(false);
         kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, (record, ack) -> {
 
-            if (!smartLifecycleService.isRunning()) 
+            // Shutting down: NACK so the record is redelivered (a bare return would skip it).
+            if (!smartLifecycleService.isRunning()) {
+                ack.nack(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
                 return;
+            }
 
             logger.info("T2200 - Received message: {}.", record.value());
             ack.acknowledge();
             bSuccess.set(true);
         });
 
-        kafkaSandbox
-            .getProducer(CST_TOPIC_NAME)
-            .send(new ProducerRecord<>(CST_TOPIC_NAME, "key1", "Hello Kafka!"));
+        try {
+            kafkaSandbox
+                .getProducer(CST_TOPIC_NAME)
+                .send(new ProducerRecord<>(CST_TOPIC_NAME, "key1", "Hello Kafka!"))
+                .get(10, TimeUnit.SECONDS);
 
-        Awaitility.await().atMost(Duration.ofSeconds(10)).untilTrue(bSuccess);
-        assertTrue(bSuccess.get(), "Message should have been received.");
+            Awaitility.await().atMost(Duration.ofSeconds(10)).untilTrue(bSuccess);
+        } finally {
+            kafkaSandbox.removeMessageListener(CST_TOPIC_NAME);
+        }
     }
 
     @Test
     @Order(5)
-    public void kafkaSandboxContainerListenerDemoTest() {
+    public void kafkaSandboxContainerListenerDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
         final String CST_TOPIC_NAME = "T2200-topic-9";
 
@@ -185,36 +175,43 @@ public class T2200_KafkaManuel_UT_Tests {
         AtomicBoolean bSuccess = new AtomicBoolean(false);
         kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, (record, ack) -> {
 
-            if (!smartLifecycleService.isRunning()) 
+            // Shutting down: NACK so the record is redelivered (a bare return would skip it).
+            if (!smartLifecycleService.isRunning()) {
+                ack.nack(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
                 return;
+            }
 
             logger.info("T2200 - Received message: {}.", record.value());
             ack.acknowledge();
             bSuccess.set(true);
         });
 
-        kafkaSandbox
-            .getKafkaTemplate(CST_TOPIC_NAME)
-            .send(CST_TOPIC_NAME, "key1", "Hello Container Listener!");
+        try {
+            kafkaSandbox
+                .getKafkaTemplate(CST_TOPIC_NAME)
+                .send(CST_TOPIC_NAME, "key1", "Hello Container Listener!")
+                .get(10, TimeUnit.SECONDS);
 
-        Awaitility.await().atMost(Duration.ofSeconds(10)).untilTrue(bSuccess);
-        assertTrue(bSuccess.get(), "Message should have been received.");
+            Awaitility.await().atMost(Duration.ofSeconds(10)).untilTrue(bSuccess);
+        } finally {
+            kafkaSandbox.removeMessageListener(CST_TOPIC_NAME);
+        }
     }
-    
+
     @Test
     @Order(6)
-    public void kafkaSandboxShareContainerListenerDemoTest() {
+    public void kafkaSandboxShareContainerListenerDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
         final String CST_TOPIC_NAME = "T2200-topic-10";
         final String CST_GROUP_ID   = "T2200-share-group-10";
 
         // Create topics.
         kafkaSandbox.addTopic(CST_TOPIC_NAME, CST_TOPIC_NAME + KafkaConstants.CST_TOPIC_DLT_POSTFIX,10, (short) 1);
-        kafkaSandbox.configureShareGroupOffsetReset(CST_GROUP_ID); 
+        kafkaSandbox.configureShareGroupOffsetReset(CST_GROUP_ID);
 
         AtomicInteger messageCount = new AtomicInteger(0);
         kafkaSandbox.setupShareMessageListener(CST_TOPIC_NAME, CST_GROUP_ID, (record, ack, consumer) -> {
- 
+
             messageCount.incrementAndGet();
             String value = (String) record.value();
 
@@ -223,44 +220,44 @@ public class T2200_KafkaManuel_UT_Tests {
                 ack.acknowledge(); // Acknowledge the message, no further delivery.
             } else if (value.startsWith("RELEASE")) {
                 logger.warn("T2200 - NACK / RETRY - offset={}", record.offset());
-                ack.release(); // Release the message, it will be redelivered to the same 
+                ack.release(); // Release the message, it will be redelivered to the same
                                // or another consumer in the group.
             } else if (value.startsWith("REJECT")) {
                 logger.error("T2200 - FINAL / DLT - offset={}", record.offset());
 
-                // In `ShareAckMode.MANUAL` mode, the callback handles the acknowledgment itself without 
-                // throwing an exception to the recoverer and calls `publishToDlt` is needed before `ack.reject()`.
+                // In `ShareAckMode.MANUAL` mode, the callback handles the acknowledgment itself without
+                // throwing an exception to the recoverer: `publishToDlt` must be called before `ack.reject()`
+                // (share groups have no built-in DLT, a rejected record is only archived).
                 kafkaSandbox.publishToDlt(CST_TOPIC_NAME, record, null);
                 ack.reject(); // Reject the message. This is a permanent rejection.
             } else if (value.startsWith("RENEW")) {
                 logger.info("T2200 - RENEW - offset={}", record.offset());
-                ack.renew(); // Renew the lock on the message, preventing it from being 
-                             // redelivered to another consumer in the group.
+                ack.renew(); // Extends the acquisition lock (not a final acknowledgement: without a
+                             // later acknowledge/release/reject, the record is redelivered).
             } else { // See previous comment about reject.
                 logger.error("T2200 - Unexpected message - offset={}", record.offset());
                 kafkaSandbox.publishToDlt(CST_TOPIC_NAME, record, null);
-                ack.reject();  
+                ack.reject();
             }
         });
 
-        String[] payloads = { "ACK:1001", "RELEASE:1002", "REJECT:1003", "RENEW:1004" };
-        KafkaTemplate<String, String> kafkaTemplate = kafkaSandbox.getKafkaTemplate(CST_TOPIC_NAME);
-        for (String payload : payloads) {
-            kafkaTemplate.send(CST_TOPIC_NAME, payload).whenComplete((result, ex) -> {
-                if (ex != null) {
-                    logger.error("T2200 - Erreur d'envoi pour {}", payload, ex);
-                    return;
-                }
+        try {
+            String[] payloads = { "ACK:1001", "RELEASE:1002", "REJECT:1003", "RENEW:1004" };
+            KafkaTemplate<String, String> kafkaTemplate = kafkaSandbox.getKafkaTemplate(CST_TOPIC_NAME);
+            for (String payload : payloads) {
+                SendResult<String, String> result = kafkaTemplate.send(CST_TOPIC_NAME, payload).get(10, TimeUnit.SECONDS);
                 logger.info(
                     "T2200 - Envoyé {} -> partition={}, offset={}",
                     payload,
                     result.getRecordMetadata().partition(),
                     result.getRecordMetadata().offset()
                 );
-            });
-        }
+            }
 
-        Awaitility.await().atMost(20, TimeUnit.SECONDS).until(() -> messageCount.get() >= 4); // Release will be redelivered, 
-        assertTrue(messageCount.get() >= 4);                                                          // so we wait for at least 4 messages to be processed.
+            // Release will be redelivered, so we wait for at least 4 messages to be processed.
+            Awaitility.await().atMost(20, TimeUnit.SECONDS).until(() -> messageCount.get() >= 4);
+        } finally {
+            kafkaSandbox.removeShareMessageListener(CST_TOPIC_NAME, CST_GROUP_ID);
+        }
     }
 }

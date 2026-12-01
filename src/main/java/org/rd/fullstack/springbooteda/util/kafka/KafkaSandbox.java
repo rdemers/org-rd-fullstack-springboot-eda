@@ -12,26 +12,18 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
- *
- * KafkaSandbox
- * ------------
- * A self-contained Kafka sandbox for local development and integration tests.
- * By default it starts an in-process EmbeddedKafkaKraftBroker (no external
- * infrastructure needed).  When bootstrapServers() is supplied to the builder
- * it connects to an already-running external cluster instead.
- *
- * Broker selection is handled by the BrokerLifecycle strategy:
- *   EmbeddedBrokerLifecycle — in-process KRaft broker (default).
- *   ExternalBrokerLifecycle — external cluster (Docker, Confluent Cloud, MSK…).
  */
 package org.rd.fullstack.springbooteda.util.kafka;
 
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AlterConfigOp;
 import org.apache.kafka.clients.admin.ConfigEntry;
+import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.DescribeClusterResult;
 import org.apache.kafka.clients.admin.DescribeTopicsResult;
 import org.apache.kafka.clients.admin.GroupListing;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsResult;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.admin.RecordsToDelete;
@@ -44,10 +36,13 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.GroupType;
+import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.Metric;
 import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.DefaultShareConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
@@ -70,22 +65,42 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.backoff.FixedBackOff;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
+/**
+ * Kafka sandbox: an embedded (or external) broker plus cached producers, templates,
+ * consumers and listener containers, for demos and integration tests.
+ * <p>
+ * <b>Thread-safety of the objects handed out:</b>
+ * <ul>
+ *   <li>{@link KafkaTemplate} (transactional or not) — safe to share between threads.</li>
+ *   <li>{@link Producer} from {@link #getProducer(String, boolean)} — cached and shared. A
+ *       non-transactional producer is thread-safe; a <b>transactional</b> one is NOT (two
+ *       threads must not run a transaction on it at the same time). Use
+ *       {@link #createProducer(String, boolean)} to get a dedicated instance.</li>
+ *   <li>{@link KafkaConsumer} from {@link #getConsumer(String, String)} — cached and shared,
+ *       and {@code KafkaConsumer} is NOT thread-safe: use it from a single thread. Use
+ *       {@link #createConsumer(String, String)} to get a dedicated instance (the caller closes it).</li>
+ * </ul>
+ * <b>Not for production data</b> when the embedded broker is used (single broker, RF 1,
+ * temporary storage lost at each restart).
+ */
 public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(KafkaSandbox.class);
@@ -95,29 +110,36 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
     // EnumSet.of(AckMode.MANUAL_IMMEDIATE, AckMode.MANUAL);
 
     // Strategy: selects embedded or external broker at build() time.
-    private final KafkaConfig     cfg;
-    private final BrokerLifecycle brokerLifecycle;
+    private final KafkaConfig         cfg;
+    private final BrokerLifecycle     brokerLifecycle;
+    private final Map<String, Object> clientProperties; // Extra client props (security, ...), may be empty.
 
     // Note: Caches grow unbounded throughout the lifetime of this sandbox instance.
     //       This should not be an issue, as cached items remain in memory
     //       for the lifetime of the process.
-    //       During shutdown, ensure that all resources are properly released. 
+    //       During shutdown, ensure that all resources are properly released.
+    //
+    // Locking: every cache is guarded by "this", except producerCache and templateCache which are
+    //          concurrent maps read WITHOUT the lock (fast path). This keeps listener threads that
+    //          publish to a DLT from blocking on the sandbox monitor (e.g. while stop() is running).
     private final Map<ErrorHandleCacheKey, DefaultErrorHandler>          errorHandlerCache;
     private final Map<ErrorHandleCacheKey, ShareConsumerRecordRecoverer> consumerRecordRecovererCache;
 
-    private final Map<ProducerCacheKey, Producer<?, ?>>                                producerCache;
-    private final Map<TemplateCacheKey, KafkaTemplate<?, ?>>                           templateCache;
-    private final Map<ConsumerCacheKey, KafkaConsumer<?, ?>>                           consumerCache;
-    private final Map<ListenerCacheKey, ConcurrentMessageListenerContainer<?, ?>>      listenerCache;
+    private final Map<ProducerCacheKey, Producer<?, ?>>                           producerCache;
+    private final Map<TemplateCacheKey, KafkaTemplate<?, ?>>                      templateCache;
+    private final Map<ConsumerCacheKey, KafkaConsumer<?, ?>>                      consumerCache;
+    private final Map<ListenerCacheKey, ConcurrentMessageListenerContainer<?, ?>> listenerCache;
     private final Map<ListenerCacheKey, ShareKafkaMessageListenerContainer<?, ?>> shareListenerCache;
 
+    // Concurrent set: monitors unregister themselves (ConsumerGroupMonitor.close()), possibly
+    // while stop() is releasing them.
     private final Set<ConsumerGroupMonitor> monitorRegistry;
 
     private record ErrorHandleCacheKey(String topicName) {}
     private record ProducerCacheKey(String topicName, String suffix) {}
     private record TemplateCacheKey(String topicName, String suffix) {}
     private record ConsumerCacheKey(String groupId, String topicName) {}
-    private record ListenerCacheKey(int concurrency, String groupId, String topicName) {}
+    private record ListenerCacheKey(String groupId, String topicName) {}
 
     public static Builder builder() {
         return new Builder();
@@ -129,13 +151,16 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         private int clusterPartitions = KafkaConstants.CST_NBR_CLUSTERS_PARTITIONS_DEFAULT;
         private int concurrency       = KafkaConstants.CST_NBR_CONCURRENCY_DEFAULT;
 
-        private boolean autoCreateTopic          = false;
-        private boolean autoStart                = false;
-        private String  externalBootstrapServers = null; // null → use embedded broker.
+        private boolean             autoCreateTopic          = false;
+        private boolean             autoStart                = false;
+        private String              externalBootstrapServers = null; // null → use embedded broker.
+        private Map<String, Object> clientProperties         = Map.of();
 
         /**
+         * Number of embedded BROKERS (despite its name, not a number of clusters).
+         *
          * @deprecated Due to a bug in the current version of EmbeddedKafkaKraftBroker, only a single
-         * cluster is supported. This method is a no-op and will be re-enabled in a future release.
+         * broker is supported. This method is a no-op and will be re-enabled in a future release.
          */
         @Deprecated
         public Builder clusters(int clusters) {
@@ -146,6 +171,11 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             return this;
         }
 
+        /**
+         * Default partition count of the topics created by the embedded broker ITSELF
+         * (constructor topics / broker-side auto-creation). Topics registered through
+         * {@code addTopic(...)} always use their own partition count. Ignored for external brokers.
+         */
         public Builder clusterPartitions(int clusterPartitions) {
             this.clusterPartitions = clusterPartitions;
             return this;
@@ -181,16 +211,29 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             return this;
         }
 
+        /**
+         * Extra client properties applied to the AdminClient (external broker) and to every
+         * producer and consumer built by the sandbox, typically the security settings of a
+         * managed cluster ({@code security.protocol}, {@code sasl.mechanism},
+         * {@code sasl.jaas.config}, ...). They never override a property set by the sandbox
+         * itself or by a topic ({@code extraProducerProps}/{@code extraConsumerProps}).
+         */
+        public Builder clientProperties(Map<String, Object> clientProperties) {
+            Objects.requireNonNull(clientProperties, "clientProperties must not be null.");
+            this.clientProperties = Map.copyOf(clientProperties);
+            return this;
+        }
+
         public KafkaSandbox build() {
             KafkaConfig cfg = new KafkaConfig(
                 UUID.randomUUID(), clusters, clusterPartitions, concurrency, autoCreateTopic
             );
 
             BrokerLifecycle lifecycle = (externalBootstrapServers != null)
-                ? new ExternalBrokerLifecycle(externalBootstrapServers, autoCreateTopic)
+                ? new ExternalBrokerLifecycle(externalBootstrapServers, autoCreateTopic, clientProperties)
                 : new EmbeddedBrokerLifecycle();
 
-            KafkaSandbox kafkaSandbox = new KafkaSandbox(cfg, lifecycle, getTopicRegistry());
+            KafkaSandbox kafkaSandbox = new KafkaSandbox(cfg, lifecycle, getTopicRegistry(), clientProperties);
             if (autoStart)
                 kafkaSandbox.start();
 
@@ -205,20 +248,21 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
     }
 
     private KafkaSandbox(KafkaConfig cfg, BrokerLifecycle brokerLifecycle,
-                         Map<String, TopicConfig> topicRegistry) {
+                         Map<String, TopicConfig> topicRegistry, Map<String, Object> clientProperties) {
         super(topicRegistry);
-        this.cfg             = Objects.requireNonNull(cfg, "KafkaConfig must not be null.");
-        this.brokerLifecycle = Objects.requireNonNull(brokerLifecycle, "BrokerLifecycle must not be null.");
+        this.cfg              = Objects.requireNonNull(cfg, "KafkaConfig must not be null.");
+        this.brokerLifecycle  = Objects.requireNonNull(brokerLifecycle, "BrokerLifecycle must not be null.");
+        this.clientProperties = Map.copyOf(Objects.requireNonNull(clientProperties, "clientProperties must not be null."));
 
         this.errorHandlerCache            = new HashMap<>();
         this.consumerRecordRecovererCache = new HashMap<>();
 
-        this.producerCache      = new HashMap<>();
-        this.templateCache      = new HashMap<>();
+        this.producerCache      = new ConcurrentHashMap<>();
+        this.templateCache      = new ConcurrentHashMap<>();
         this.consumerCache      = new HashMap<>();
         this.listenerCache      = new HashMap<>();
         this.shareListenerCache = new HashMap<>();
-        this.monitorRegistry    = new HashSet<>();
+        this.monitorRegistry    = ConcurrentHashMap.newKeySet();
     }
 
     public synchronized void start() {
@@ -233,12 +277,14 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         if (!brokerLifecycle.isStarted())
             return;
 
-        monitorRegistry.forEach(m -> { close(m); });
-        consumerCache.forEach((key,value) -> { close(value); });
-        listenerCache.forEach((key,value) -> { close(value); });
-        shareListenerCache.forEach((key,value) -> { close(value); });
-        templateCache.forEach((key,value) -> { close(value); });
-        producerCache.forEach((key,value) -> { close(value); });
+        // Iterate over COPIES: closing a monitor unregisters it from monitorRegistry.
+        // Listeners are stopped before the templates/producers they may use (DLT).
+        List.copyOf(monitorRegistry).forEach(m -> close(m));
+        List.copyOf(listenerCache.values()).forEach(c -> close(c));
+        List.copyOf(shareListenerCache.values()).forEach(c -> close(c));
+        List.copyOf(consumerCache.values()).forEach(c -> close(c));
+        List.copyOf(templateCache.values()).forEach(t -> close(t));
+        List.copyOf(producerCache.values()).forEach(p -> close(p));
 
         errorHandlerCache.clear();
         consumerRecordRecovererCache.clear();
@@ -263,9 +309,14 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         return getProducer(topicName, false);
     }
 
+    /**
+     * Returns the CACHED producer of a topic (one non-transactional and one transactional per topic).
+     * A transactional producer must not be used by two threads at the same time: see
+     * {@link #createProducer(String, boolean)}.
+     */
     @SuppressWarnings("unchecked")
-    public synchronized <K, V> Producer<K, V> getProducer(String topicName, boolean indTrxFlag) {
-        brokerLifecycle.requireStarted();        
+    public <K, V> Producer<K, V> getProducer(String topicName, boolean indTrxFlag) {
+        brokerLifecycle.requireStarted();
         Objects.requireNonNull(topicName, "topicName must not be null.");
 
         final ProducerCacheKey key =
@@ -277,13 +328,36 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         if (cached != null)
             return (Producer<K, V>) cached;
 
+        synchronized (this) {
+            brokerLifecycle.requireStarted();
+            cached = producerCache.get(key);
+            if (cached != null)
+                return (Producer<K, V>) cached;
+
+            Producer<K, V> created = createProducer(topicName, indTrxFlag);
+            producerCache.put(key, created);
+            return created;
+        }
+    }
+
+    /**
+     * Creates a NEW, non-cached producer for a topic. The caller owns it and must close it.
+     * A transactional producer gets a unique {@code transactional.id} and is already initialized.
+     * <p>
+     * Note: the transactional id is random, so there is no zombie fencing across restarts
+     * (atomic writes only); a real exactly-once producer needs a stable id.
+     */
+    public <K, V> Producer<K, V> createProducer(String topicName, boolean indTrxFlag) {
+        brokerLifecycle.requireStarted();
+        Objects.requireNonNull(topicName, "topicName must not be null.");
+
         final TopicConfig topicConfig = getTopicConfig(topicName);
-        Producer<K, V> created =
-            new KafkaProducer<>(
-                ConfigProvider.buildProducerConfig(brokerLifecycle.getBootstrapServers(), topicConfig,
-                (indTrxFlag ? Optional.of(getUniqueTrxID()) : Optional.empty()))
-            );
-        
+        final String bootstrap = brokerLifecycle.getBootstrapServers();
+        Map<String, Object> props = indTrxFlag
+            ? ConfigProvider.buildTransactionalProducerConfig(bootstrap, topicConfig, getUniqueTrxID())
+            : ConfigProvider.buildProducerConfig(bootstrap, topicConfig);
+
+        Producer<K, V> created = new KafkaProducer<>(applyClientProperties(props));
         if (indTrxFlag) {
             try {
                 created.initTransactions();
@@ -292,11 +366,6 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
                 throw ex;
             }
         }
-
-        Producer<?, ?> previous = producerCache.putIfAbsent(key, created);
-        if (previous != null)
-            throw new IllegalStateException("Producer was already in MAP ???");
-
         return created;
     }
 
@@ -305,7 +374,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
     }
 
     @SuppressWarnings("unchecked")
-    public synchronized <K, V> KafkaTemplate<K, V> getKafkaTemplate(String topicName, boolean indTrxFlag) {
+    public <K, V> KafkaTemplate<K, V> getKafkaTemplate(String topicName, boolean indTrxFlag) {
         brokerLifecycle.requireStarted();
         Objects.requireNonNull(topicName, "topicName must not be null.");
 
@@ -313,28 +382,38 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             new TemplateCacheKey(topicName,
                 (indTrxFlag ? KafkaConstants.CST_TRX_TRX_POSTFIX : KafkaConstants.CST_TRX_NO_TRX_POSTFIX));
 
+        // Fast path: no lock (called from listener threads when publishing to a DLT).
         KafkaTemplate<?, ?> cached = templateCache.get(key);
         if (cached != null)
             return (KafkaTemplate<K, V>) cached;
 
-        final TopicConfig cfg = getTopicConfig(topicName);
-        ProducerFactory<K, V> pf = buildProducerFactory(cfg,
-            (indTrxFlag ? Optional.of(getUniqueTrxID()) : Optional.empty()));
+        synchronized (this) {
+            brokerLifecycle.requireStarted();
+            cached = templateCache.get(key);
+            if (cached != null)
+                return (KafkaTemplate<K, V>) cached;
 
-        KafkaTemplate<K, V> template = new KafkaTemplate<>(pf);
-        template.setDefaultTopic(topicName);
+            final TopicConfig topicCfg = getTopicConfig(topicName);
+            ProducerFactory<K, V> pf = buildProducerFactory(topicCfg,
+                (indTrxFlag ? getUniqueTrxID() : null));
 
-        KafkaTemplate<?, ?> previous = templateCache.putIfAbsent(key, template);
-        if (previous != null)
-            throw new IllegalStateException("KafkaTemplate was already in MAP ???");
+            KafkaTemplate<K, V> template = new KafkaTemplate<>(pf);
+            template.setDefaultTopic(topicName);
 
-        return template;
+            templateCache.put(key, template);
+            return template;
+        }
     }
 
     public <K, V> KafkaConsumer<K, V> getConsumer(String topicname) {
         return getConsumer(null, topicname);
     }
 
+    /**
+     * Returns the CACHED consumer for (group, topic). {@code KafkaConsumer} is NOT thread-safe:
+     * the returned instance must only be used from a single thread. Use
+     * {@link #createConsumer(String, String)} to get a dedicated instance.
+     */
     @SuppressWarnings("unchecked")
     public synchronized <K, V> KafkaConsumer<K, V> getConsumer(String group, String topicName) {
         brokerLifecycle.requireStarted();
@@ -344,19 +423,25 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         KafkaConsumer<?, ?> cached = consumerCache.get(key);
         if (cached != null)
             return (KafkaConsumer<K, V>) cached;
-        
-        TopicConfig cfg = getTopicConfig(topicName);
-        KafkaConsumer<K, V> consumer = new KafkaConsumer<>(
-            ConfigProvider.buildConsumerConfig(brokerLifecycle.getBootstrapServers(), group, cfg)
-        );
 
-        KafkaConsumer<?, ?> previous = consumerCache.putIfAbsent(key, consumer);
-        if (previous != null)
-            throw new IllegalStateException("KafkaConsumer was already in MAP ???");
-
+        KafkaConsumer<K, V> consumer = createConsumer(group, topicName);
+        consumerCache.put(key, consumer);
         return consumer;
     }
-    
+
+    /**
+     * Creates a NEW, non-cached consumer configured for a topic (group may be null).
+     * The caller owns it and must close it (try-with-resources).
+     */
+    public <K, V> KafkaConsumer<K, V> createConsumer(String group, String topicName) {
+        brokerLifecycle.requireStarted();
+        Objects.requireNonNull(topicName, "topicName must not be null.");
+
+        TopicConfig topicCfg = getTopicConfig(topicName);
+        return new KafkaConsumer<>(applyClientProperties(
+            ConfigProvider.buildConsumerConfig(brokerLifecycle.getBootstrapServers(), group, topicCfg)));
+    }
+
     public <K, V> void setupMessageListener(String topicName, MessageListener<K, V> listener) {
         setupMessageListener(cfg.concurrency(), cfg.uuidID().toString(), topicName, AckMode.MANUAL_IMMEDIATE, listener);
     }
@@ -373,6 +458,10 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         setupMessageListener(cfg.concurrency(), cfg.uuidID().toString(), topicName, AckMode.MANUAL_IMMEDIATE, listener);
     }
 
+    /**
+     * Starts a listener container for (group, topic). If a container already exists for
+     * the same (group, topic), it is stopped and replaced (whatever its concurrency).
+     */
     public synchronized <K, V>  void setupMessageListener(int concurrency, String groupId, String topicName,
                                                           AckMode ackMode, GenericMessageListener<ConsumerRecord<K, V>> listener) {
         brokerLifecycle.requireStarted();
@@ -383,39 +472,48 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         if (groupId.isEmpty() || topicName.isEmpty() || concurrency <= 0)
             throw new IllegalArgumentException("Invalid parameters for listener setup.");
 
-        final ListenerCacheKey key = new ListenerCacheKey(concurrency, groupId, topicName);
-
         // User want to change the listener.
-        if (listenerCache.containsKey(key)) {
-            close(listenerCache.get(key));
-            listenerCache.remove(key);
-        }
+        removeMessageListener(topicName, groupId);
 
-        TopicConfig cfg = getTopicConfig(topicName);
-        if (concurrency > cfg.partitions())
+        TopicConfig topicCfg = getTopicConfig(topicName);
+        if (concurrency > topicCfg.partitions())
             logger.warn("The concurrent threads requested is greater than the partitions (concurrency: {}, partitions: {}).",
-                         concurrency, cfg.partitions());
+                         concurrency, topicCfg.partitions());
 
         ContainerProperties props = new ContainerProperties(topicName);
         props.setAckMode(ackMode);
 
         ConcurrentMessageListenerContainer<K, V> container =
             new ConcurrentMessageListenerContainer<>(
-                new DefaultKafkaConsumerFactory<>(
-                    ConfigProvider.buildConsumerConfig(brokerLifecycle.getBootstrapServers(), groupId, cfg)
+                new DefaultKafkaConsumerFactory<>(applyClientProperties(
+                    ConfigProvider.buildConsumerConfig(brokerLifecycle.getBootstrapServers(), groupId, topicCfg))
                 ), props
             );
 
-        container.setCommonErrorHandler(getErrorHandler(topicName)); 
+        container.setCommonErrorHandler(getErrorHandler(topicName));
         container.setupMessageListener(listener);
         container.setConcurrency(concurrency);
         container.start();
 
-        ConcurrentMessageListenerContainer<?, ?> previous = listenerCache.putIfAbsent(key, container);
-        if (previous != null)
-            throw new IllegalStateException("ConcurrentMessageListenerContainer was already in MAP ???");
-
+        listenerCache.put(new ListenerCacheKey(groupId, topicName), container);
         logger.debug("Listener started for topic {} group {}.", topicName, groupId);
+    }
+
+    /** Stops and removes the listener of the default group (sandbox id) for a topic. */
+    public boolean removeMessageListener(String topicName) {
+        return removeMessageListener(topicName, cfg.uuidID().toString());
+    }
+
+    /** Stops and removes the listener container of (group, topic), if any. */
+    public synchronized boolean removeMessageListener(String topicName, String groupId) {
+        ConcurrentMessageListenerContainer<?, ?> existing =
+            listenerCache.remove(new ListenerCacheKey(groupId, topicName));
+        if (existing == null)
+            return false;
+
+        close(existing);
+        logger.debug("Listener removed for topic {} group {}.", topicName, groupId);
+        return true;
     }
 
     public <K, V> void setupShareMessageListener(String topicName, MessageListener<K, V> listener) {
@@ -434,7 +532,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         setupShareMessageListener(cfg.concurrency(), groupId, topicName, ShareAckMode.MANUAL, listener);
     }
 
-    public synchronized <K, V>  void setupShareMessageListener(int concurrency, String groupId, String topicName, ShareAckMode ackMode, 
+    public synchronized <K, V>  void setupShareMessageListener(int concurrency, String groupId, String topicName, ShareAckMode ackMode,
                                                                GenericMessageListener<ConsumerRecord<K, V>> listener) {
         brokerLifecycle.requireStarted();
         Objects.requireNonNull(topicName, "topicName must not be null.");
@@ -444,26 +542,26 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         if (groupId.isEmpty() || topicName.isEmpty() || concurrency <= 0)
             throw new IllegalArgumentException("Invalid parameters for share listener setup.");
 
-        final ListenerCacheKey key = new ListenerCacheKey(concurrency, groupId, topicName);
-
         // User want to change the listener.
-        if (shareListenerCache.containsKey(key)) {
-            close(shareListenerCache.get(key));
-            shareListenerCache.remove(key);
-        }
+        removeShareMessageListener(topicName, groupId);
 
-        TopicConfig cfg = getTopicConfig(topicName);
-        if (concurrency > cfg.partitions())
+        TopicConfig topicCfg = getTopicConfig(topicName);
+        if (concurrency > topicCfg.partitions())
             logger.warn("The concurrent threads requested is greater than the partitions (concurrency: {}, partitions: {}).",
-                         concurrency, cfg.partitions());
+                         concurrency, topicCfg.partitions());
+
+        // Pre-create the DLT template now, so that listener threads never have to create it
+        // (and therefore never wait for the sandbox monitor) when they publish to the DLT.
+        if (!topicCfg.dltName().isEmpty())
+            getKafkaTemplate(topicCfg.dltName(), false);
 
         ContainerProperties props = new ContainerProperties(topicName);
         props.setShareAckMode(ackMode);
 
         ShareKafkaMessageListenerContainer<K, V> container =
             new ShareKafkaMessageListenerContainer<>(
-                new DefaultShareConsumerFactory<>(
-                    ConfigProvider.buildShareConsumerConfig(brokerLifecycle.getBootstrapServers(), groupId, cfg)
+                new DefaultShareConsumerFactory<>(applyClientProperties(
+                    ConfigProvider.buildShareConsumerConfig(brokerLifecycle.getBootstrapServers(), groupId, topicCfg))
                 ), props
             );
 
@@ -472,11 +570,25 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         container.setConcurrency(concurrency);
         container.start();
 
-        ShareKafkaMessageListenerContainer<?, ?> previous = shareListenerCache.putIfAbsent(key, container);
-        if (previous != null)
-            throw new IllegalStateException("ShareKafkaMessageListenerContainer was already in MAP ???");
-
+        shareListenerCache.put(new ListenerCacheKey(groupId, topicName), container);
         logger.debug("ShareListener started for topic {} group {}.", topicName, groupId);
+    }
+
+    /** Stops and removes the share listener of the default group (sandbox id) for a topic. */
+    public boolean removeShareMessageListener(String topicName) {
+        return removeShareMessageListener(topicName, cfg.uuidID().toString());
+    }
+
+    /** Stops and removes the share listener container of (group, topic), if any. */
+    public synchronized boolean removeShareMessageListener(String topicName, String groupId) {
+        ShareKafkaMessageListenerContainer<?, ?> existing =
+            shareListenerCache.remove(new ListenerCacheKey(groupId, topicName));
+        if (existing == null)
+            return false;
+
+        close(existing);
+        logger.debug("ShareListener removed for topic {} group {}.", topicName, groupId);
+        return true;
     }
 
     /**
@@ -509,17 +621,24 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
                 .all()
                 .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-            // Wait for the share group configuration to be applied.
-            // To be fixed in a future release of EmbeddedKafkaKraftBroker.  
-            // Currently, the group configuration is not applied immediately.
-            Thread.sleep(KafkaConstants.CST_REQUEST_TIMEOUT_MS_CONFIG); 
+            // The broker acknowledges the change before the share coordinator applies it.
+            // To be removed with a future release of EmbeddedKafkaKraftBroker.
+            Thread.sleep(KafkaConstants.CST_SHARE_GROUP_CONFIG_PROPAGATION_MS);
         } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while configuring share group " + groupId + ".", ex);
         } catch (ExecutionException | TimeoutException ex) {
             throw new IllegalStateException("Failed to configure share group " + groupId + ".", ex);
         }
     }
 
+    /**
+     * Sets the committed offsets of a consumer group (administrative operation, AdminClient).
+     * Each requested offset is clamped to [0, log-end-offset].
+     * <p>
+     * The group must have NO active member (Kafka rejects the change otherwise). It is
+     * created if it does not exist yet.
+     */
     public void seekConsumerGroupOffsets(String topicName, String groupId, Map<Integer, Long> partitionOffsets) {
         brokerLifecycle.requireStarted();
         Objects.requireNonNull(topicName,        "TopicName must not be null.");
@@ -528,31 +647,32 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         if (groupId.isEmpty() || topicName.isEmpty() || partitionOffsets.isEmpty())
             throw new IllegalArgumentException("Invalid parameters for consumer setup.");
 
-        // Note: This method uses assign() (manual partition assignment) rather than subscribe().
-        // The consumer will not trigger a group rebalance, so the committed offsets are written
-        // directly to the group coordinator without joining the group. This is intentional for
-        // administrative offset management, but the consumer group must already exist.
-        KafkaConsumer<?, ?> consumer = getConsumer(groupId, topicName);
+        // Note: the previous implementation used assign() + seek() + poll() + commitSync().
+        // The poll() moved the position past the fetched records, so the committed offsets
+        // were NOT the requested ones. The AdminClient commits exactly what is asked.
+        AdminClient admin = getAdminClient();
+        Map<TopicPartition, OffsetSpec> latestSpecs = new HashMap<>();
+        partitionOffsets.keySet().forEach(p -> latestSpecs.put(new TopicPartition(topicName, p), OffsetSpec.latest()));
+
         try {
-            List<TopicPartition> tps = partitionOffsets.keySet()
-                .stream()
-                .map(p -> new TopicPartition(topicName, p))
-                .toList();
+            Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> ends =
+                admin.listOffsets(latestSpecs).all().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-            consumer.assign(tps);
+            Map<TopicPartition, OffsetAndMetadata> target = new HashMap<>();
+            partitionOffsets.forEach((partition, offset) -> {
+                Objects.requireNonNull(offset, "Offset must not be null for partition " + partition + ".");
+                TopicPartition tp = new TopicPartition(topicName, partition);
+                long end = ends.get(tp).offset();
+                target.put(tp, new OffsetAndMetadata(Math.max(0L, Math.min(offset, end))));
+            });
 
-            // Move the offsets to the desired position.
-            for (TopicPartition tp : tps) {
-                long offset = partitionOffsets.get(tp.partition());
-                long end = consumer.endOffsets(List.of(tp)).get(tp);
-                consumer.seek(tp, Math.min(offset, end));
-            }
-
-            consumer.poll(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
-            consumer.commitSync();
-        } catch (Exception ex) {
-            logger.warn("Failed to seek/commit offsets for group {} on topic {}: {}.", groupId, topicName, ex);
-            throw new IllegalStateException("Failed to seek/commit offsets for group " + groupId + " on topic " + topicName, ex);
+            admin.alterConsumerGroupOffsets(groupId, target).all()
+                .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while committing offsets for group " + groupId + " on topic " + topicName, ex);
+        } catch (ExecutionException | TimeoutException ex) {
+            throw new IllegalStateException("Failed to commit offsets for group " + groupId + " on topic " + topicName, ex);
         }
     }
 
@@ -567,52 +687,61 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         monitorRegistry.remove(monitor);
     }
 
-    public <K, V> void publishToDlt(String sourceTopic, ConsumerRecord<K, V> record, Throwable cause) {
+    /**
+     * Publishes a copy of a consumed record to the DLT of its source topic.
+     * The original record is not modified (its headers are copied).
+     *
+     * @return {@code true} if published, {@code false} if the source topic has no DLT
+     *         (the record is then dropped, with a warning).
+     */
+    public <K, V> boolean publishToDlt(String sourceTopic, ConsumerRecord<K, V> record, Throwable cause) {
         brokerLifecycle.requireStarted();
         Objects.requireNonNull(sourceTopic, "sourceTopic must not be null.");
         Objects.requireNonNull(record, "record must not be null.");
 
         TopicConfig topicCfg = getTopicConfig(sourceTopic);
         String dltName = topicCfg.dltName();
-        if (dltName == null || dltName.isBlank()) {
+        if (dltName.isEmpty()) {
             logger.warn("No DLT configured for topic {}; dropping rejected record at partition {} offset {}.",
                 sourceTopic, record.partition(), record.offset());
-            return;
+            return false;
         }
 
-        ProducerRecord<K, V> dltRecord = new ProducerRecord<>(dltName, null, record.key(), record.value(), record.headers());
-
+        // COPY the headers: the producer makes the headers of the record it sends read-only.
+        // Sharing them would modify — and then freeze — the headers of the consumed record.
+        RecordHeaders headers = new RecordHeaders(record.headers().toArray());
         if (cause != null) {
-            dltRecord.headers().add(
-                KafkaConstants.CST_HEADER_FLINK_DLT_CAUSE,
-                cause.getMessage() != null ? cause.getMessage().getBytes(java.nio.charset.StandardCharsets.UTF_8)
-                                        : cause.getClass().getName().getBytes(java.nio.charset.StandardCharsets.UTF_8)
-            );
+            String why = (cause.getMessage() != null) ? cause.getMessage() : cause.getClass().getName();
+            headers.add(KafkaConstants.CST_HEADER_FLINK_DLT_CAUSE, why.getBytes(StandardCharsets.UTF_8));
         }
 
-        @SuppressWarnings("unchecked")
-        KafkaTemplate<K, V> dltTemplate = (KafkaTemplate<K, V>) getKafkaTemplate(dltName, false);
+        ProducerRecord<K, V> dltRecord = new ProducerRecord<>(dltName, null, record.key(), record.value(), headers);
+
+        KafkaTemplate<K, V> dltTemplate = getKafkaTemplate(dltName, false);
         dltTemplate.send(dltRecord).join();
+        return true;
     }
 
     public void flushDLTForTopic(String sourceTopic) throws Exception {
 
         brokerLifecycle.requireStarted();
-        TopicConfig cfg = getTopicConfig(sourceTopic);
-        String dltName = cfg.dltName();
+        TopicConfig topicCfg = getTopicConfig(sourceTopic);
+        String dltName = topicCfg.dltName();
 
-        if (dltName == null || dltName.isBlank())
+        if (dltName.isEmpty())
             throw new IllegalStateException("No DLT configured for topic: " + sourceTopic);
 
         flushTopic(dltName);
     }
 
+    /** Deletes every record of a topic (cleanup.policy=delete), up to the high watermark. */
     public void flushTopic(String topic) throws Exception {
+        Objects.requireNonNull(topic, "topic must not be null.");
         AdminClient adminClient = brokerLifecycle.getAdminClient();
 
         // Discover all partitions.
-        var description = adminClient
-            .describeTopics(java.util.List.of(topic))
+        TopicDescription description = adminClient
+            .describeTopics(List.of(topic))
             .allTopicNames()
             .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .get(topic);
@@ -633,7 +762,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
 
     public boolean isStarted() {
       return brokerLifecycle.isStarted();
-    }       
+    }
 
     public KafkaConfig getCfg() {
         return cfg;
@@ -643,29 +772,32 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         return brokerLifecycle.getBootstrapServers();
     }
 
-
     public Map<String,Object> buildProducerConfig() {
-        return ConfigProvider.buildProducerConfig(brokerLifecycle.getBootstrapServers());
+        return applyClientProperties(ConfigProvider.buildProducerConfig(brokerLifecycle.getBootstrapServers()));
     }
 
     public Map<String, Object> buildConsumerConfig() {
-        return ConfigProvider.buildConsumerConfig(brokerLifecycle.getBootstrapServers());
+        return applyClientProperties(ConfigProvider.buildConsumerConfig(brokerLifecycle.getBootstrapServers()));
     }
 
     public Map<String, Object> buildShareConsumerConfig() {
-       return ConfigProvider.buildShareConsumerConfig(brokerLifecycle.getBootstrapServers());
+       return applyClientProperties(ConfigProvider.buildShareConsumerConfig(brokerLifecycle.getBootstrapServers()));
     }
 
+    /** Topics present on the broker (LIVE metadata), internal topics excluded. */
     public Set<String> getTopics() {
         try {
             return brokerLifecycle.getTopics().stream()
-                .filter(t -> KafkaConstants.CST_RESERVED_TOPIC_NAMES.stream().noneMatch(t::startsWith))
+                .filter(t -> !TopicConfig.isReservedTopicName(t))
                 .collect(Collectors.toUnmodifiableSet());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while retrieving topics from broker.", ex);
         } catch (Exception ex) {
             throw new IllegalStateException("Failed to retrieve topics from broker.", ex);
         }
     }
-    
+
     public AdminClient getAdminClient() {
         return brokerLifecycle.getAdminClient();
     }
@@ -679,7 +811,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
 
         // 1. Cluster infos.
         DescribeClusterResult cluster = adm.describeCluster();
-        String clusterId  = getCfg().uuidID().toString(); // cluster.clusterId().get();
+        String clusterId  = cluster.clusterId().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         String clusterIp  = getBootstrapServers();
         int brokers       = cluster.nodes().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS).size();
         String controller = cluster.controller().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS).toString();
@@ -704,6 +836,15 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         return new KafkaDashboard(clusterId, clusterIp, brokers, controller, summaries, groupLagSummaries);
     }
 
+    /**
+     * Error handler used by the listener containers of a topic: retry policy of
+     * {@code topicName}, then publication to the DLT of the record's OWN source topic.
+     * <p>
+     * The DLT is resolved per record ({@code record.topic()}), so the handler can safely be
+     * shared by a container factory serving several topics: a record whose topic has no
+     * DLT (or is not registered) is logged and skipped after its retries, it is never sent
+     * to the DLT of another topic.
+     */
     public synchronized DefaultErrorHandler getErrorHandler(String topicName) {
         brokerLifecycle.requireStarted();
         Objects.requireNonNull(topicName, "Topic name must not be null.");
@@ -715,35 +856,36 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             return handler;
 
         // Retrieve source topic configuration.
-        TopicConfig cfg = getTopicConfig(topicName);
+        TopicConfig topicCfg = getTopicConfig(topicName);
 
-        // A dedicated DLT must be configured.
-        final String dltName = cfg.dltName();
-
-        KafkaTemplate<Object, Object> template = null;
+        final String dltName = topicCfg.dltName();
         if (!dltName.isEmpty()) {
-            if (topicName.equals(dltName))
-                throw new IllegalStateException("Source topic and DLT must be different.");
-
             if (!getTopicRegistry().containsKey(dltName))
                 throw new IllegalStateException("DLT is not registered: " + dltName);
 
-            // Non-transactional producer for DLT recovery.
-            template = getKafkaTemplate(dltName, false);
+            // Pre-create the non-transactional DLT template (avoids creating it from a listener thread).
+            getKafkaTemplate(dltName, false);
             // To be completed  ... Next release.
-            // getKafkaTemplate(dltName, TRANSACTIONAL_ACK_MODES.contains(ackMode));        
+            // getKafkaTemplate(dltName, TRANSACTIONAL_ACK_MODES.contains(ackMode));
         }
 
         // Use the retry policy of the source topic.
-        handler = buildErrorHandler(template, cfg.retryInterval(), cfg.retryAttempts());
-
-        DefaultErrorHandler previous = errorHandlerCache.putIfAbsent(key, handler);
-        if (previous != null)
-            throw new IllegalStateException("DefaultErrorHandler was already in MAP ???");
-
+        handler = buildErrorHandler(topicCfg.retryInterval(), topicCfg.retryAttempts());
+        errorHandlerCache.put(key, handler);
         return handler;
     }
 
+    /**
+     * Recoverer of the share listener containers: called when the listener throws.
+     * <ul>
+     *   <li>DLT configured for the record's source topic and published → {@code REJECT}
+     *       (archived on the source topic, a copy is in the DLT).</li>
+     *   <li>No DLT for the record's source topic → {@code REJECT}, with a warning (record dropped).</li>
+     *   <li>DLT publication failed → {@code RELEASE}: the record is redelivered (up to the
+     *       share group delivery count limit) instead of being lost.</li>
+     * </ul>
+     * Like {@link #getErrorHandler(String)}, the DLT is resolved from {@code record.topic()}.
+     */
     public synchronized ShareConsumerRecordRecoverer getShareConsumerRecordHandler(String topicName) {
         brokerLifecycle.requireStarted();
         Objects.requireNonNull(topicName, "Topic name must not be null.");
@@ -754,66 +896,30 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             return cached;
         }
 
+        getTopicConfig(topicName); // Validates that the topic is registered.
+
         ShareConsumerRecordRecoverer recoverer = (record, ex) -> {
-            publishToDlt(topicName, record, ex);
-            return AcknowledgeType.REJECT;
+            final String source = record.topic();
+            final TopicConfig sourceCfg = getTopicRegistry().get(source);
+            if (sourceCfg == null || sourceCfg.dltName().isEmpty()) {
+                logger.warn("No DLT for topic {}; rejecting record at partition {} offset {}.",
+                    source, record.partition(), record.offset(), ex);
+                return AcknowledgeType.REJECT;
+            }
+
+            try {
+                publishToDlt(source, record, ex);
+                return AcknowledgeType.REJECT;
+            } catch (RuntimeException publishFailure) {
+                logger.error("Failed to publish record to DLT {}; releasing it: topic={}, partition={}, offset={}.",
+                    sourceCfg.dltName(), source, record.partition(), record.offset(), publishFailure);
+                return AcknowledgeType.RELEASE;
+            }
         };
 
-        ShareConsumerRecordRecoverer previous = consumerRecordRecovererCache.putIfAbsent(key, recoverer);
-        if (previous != null) {
-            throw new IllegalStateException("ShareConsumerRecordRecoverer was already in MAP ???");
-        }
-
+        consumerRecordRecovererCache.put(key, recoverer);
         return recoverer;
     }
-
-    /* Old way of building a ShareConsumerRecordRecoverer with retry policy. To be completed or deleted in a future release.
-    public synchronized ShareConsumerRecordRecoverer getShareConsumerRecordHandler(String topicName) {
-        brokerLifecycle.requireStarted();
-        Objects.requireNonNull(topicName, "Topic name must not be null.");
-        final ErrorHandleCacheKey key = new ErrorHandleCacheKey(topicName);
-
-        // Reuse existing handler.
-        ShareConsumerRecordRecoverer handler = consumerRecordRecovererCache.get(key);
-        if (handler != null)
-            return handler;
-
-        // Retrieve source topic configuration.
-        TopicConfig cfg = getTopicConfig(topicName);
-
-        // A dedicated DLT must be configured.
-        final String dltName = cfg.dltName();
-
-        KafkaTemplate<Object, Object> template = null;
-        if (!dltName.isEmpty()) {
-            if (topicName.equals(dltName))
-                throw new IllegalStateException("Source topic and DLT must be different.");
-
-            if (!getTopicRegistry().containsKey(dltName))
-                throw new IllegalStateException("DLT is not registered: " + dltName);
-
-            // Non-transactional producer for DLT recovery.
-            template = getKafkaTemplate(dltName, false);
-            // To be completed  ... Next release.
-            // getKafkaTemplate(dltName, TRANSACTIONAL_ACK_MODES.contains(ackMode));        
-        }
-
-        // No DLT configured.
-        if (template == null) {
-            return (record, ex) -> {
-                logger.error("Share Consumer processing failed", ex);
-                return AcknowledgeType.REJECT;
-            };
-        }
-
-        // Use the retry policy of the source topic.
-        handler = buildShareConsumerRecordHandler(template, cfg.retryInterval(), cfg.retryAttempts());
-        ShareConsumerRecordRecoverer previous = consumerRecordRecovererCache.putIfAbsent(key, handler);
-        if (previous != null)
-            throw new IllegalStateException("ShareConsumerRecordRecoverer was already in MAP ???");
-
-        return handler;
-    } */
 
     @Override
     public String toString() {
@@ -826,96 +932,124 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
                ", ports=" + ports + "]";
     }
 
+    /**
+     * Lag of every consumer group (consumer and classic protocols; share groups are not covered).
+     * Batched: one describe, one list-offsets for the groups, one list-offsets for the log ends.
+     * A group (or partition) in error does not fail the whole computation.
+     */
     private List<GroupLagSummary> calculateConsumerGroupsLag(AdminClient adm) throws Exception {
-        // 1. List all groups (universal API listGroups).
+        // 1. List all groups (universal API listGroups), keep consumer & classic groups.
         Collection<GroupListing> allGroups =
             adm.listGroups().all().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        List<GroupLagSummary> summaries = new ArrayList<>();
 
-        for (GroupListing group : allGroups) {
-            // 2. Filter to keep only groups of type CONSUMER.
-            boolean isConsumerGroup = group.type().map(type -> type == GroupType.CONSUMER).orElse(true);
-            if (!isConsumerGroup)
-                continue;
+        List<String> groupIds = allGroups.stream()
+            .filter(g -> g.type().map(t -> t == GroupType.CONSUMER || t == GroupType.CLASSIC).orElse(true))
+            .map(GroupListing::groupId)
+            .distinct()
+            .toList();
 
-            String groupId = group.groupId();
+        if (groupIds.isEmpty())
+            return List.of();
 
-            // 3. Retrieve the group's current offsets (where the consumer stands).
-            Map<TopicPartition, OffsetAndMetadata> currentOffsets = adm
-                .listConsumerGroupOffsets(groupId)
-                .partitionsToOffsetAndMetadata()
-                .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        // 2. Batched requests: real state + committed offsets of every group.
+        Map<String, KafkaFuture<ConsumerGroupDescription>> describedGroups =
+            adm.describeConsumerGroups(groupIds).describedGroups();
+        Map<String, ListConsumerGroupOffsetsSpec> specs = new HashMap<>();
+        groupIds.forEach(id -> specs.put(id, new ListConsumerGroupOffsetsSpec()));
+        ListConsumerGroupOffsetsResult offsetsResult = adm.listConsumerGroupOffsets(specs);
 
-            if (currentOffsets.isEmpty()) {
-                // STABLE, PREPARING_REBALANCE, COMPLETING_REBALANCE, DEAD, etc.
-                // use describeConsumerGroups to get the real status.
-                summaries.add(new GroupLagSummary(groupId, 0L, "UNKNOWN"));
-                continue;
+        Map<String, String> status = new LinkedHashMap<>();
+        Map<String, Map<TopicPartition, Long>> committedByGroup = new HashMap<>();
+        Set<TopicPartition> allPartitions = new HashSet<>();
+
+        for (String groupId : groupIds) {
+            try {
+                status.put(groupId, describedGroups.get(groupId)
+                    .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS).groupState().toString());
+            } catch (Exception ex) {
+                restoreInterrupt(ex);
+                status.put(groupId, "UNKNOWN");
+                logger.debug("Cannot describe group {}:", groupId, ex);
             }
 
-            // 4. Identify the target partitions to request Log End Offsets (LEO).
-            Set<TopicPartition> partitions = currentOffsets.keySet();
+            try {
+                Map<TopicPartition, Long> committed = new HashMap<>();
+                offsetsResult.partitionsToOffsetAndMetadata(groupId)
+                    .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .forEach((tp, om) -> { if (om != null) committed.put(tp, om.offset()); });
+                committedByGroup.put(groupId, committed);
+                allPartitions.addAll(committed.keySet());
+            } catch (Exception ex) {
+                restoreInterrupt(ex);
+                status.put(groupId, "ERROR");
+                logger.warn("Cannot list the offsets of group {}:", groupId, ex);
+            }
+        }
 
-            // Prepare the query to obtain the most recent offset (Latest).
-            Map<TopicPartition, OffsetSpec> latestSpecs = partitions.stream()
+        // 3. Log End Offsets (LEO) of every partition, in one request; resolved per partition.
+        Map<TopicPartition, Long> endOffsets = new HashMap<>();
+        if (!allPartitions.isEmpty()) {
+            Map<TopicPartition, OffsetSpec> latestSpecs = allPartitions.stream()
                 .collect(Collectors.toMap(tp -> tp, tp -> OffsetSpec.latest()));
-
-            // 5. Retrieve the Log End Offsets (LEO) from the broker.
-            Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> endOffsets =
-                adm.listOffsets(latestSpecs).all().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-
-            // 6. Calculate the total lag (sum of gaps per partition).
-            long totalLag = 0;
-            for (TopicPartition tp : partitions) {
-                long current = currentOffsets.get(tp).offset();
-
-                // Safety in case the partition disappeared between calls.
-                if (endOffsets.containsKey(tp)) {
-                    long end = endOffsets.get(tp).offset();
-                    // The lag cannot be negative (in theory).
-                    totalLag += Math.max(0, end - current);
+            ListOffsetsResult listOffsets = adm.listOffsets(latestSpecs);
+            for (TopicPartition tp : allPartitions) {
+                try {
+                    endOffsets.put(tp, listOffsets.partitionResult(tp)
+                        .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS).offset());
+                } catch (Exception ex) {
+                    // E.g. the partition disappeared between the calls.
+                    restoreInterrupt(ex);
+                    logger.debug("Cannot get the log end offset of {}:", tp, ex);
                 }
             }
+        }
 
-            // 7. Add to summary (could also include state via describeGroups if needed).
-            summaries.add(new GroupLagSummary(groupId, totalLag, "ACTIVE"));
+        // 4. Total lag per group (sum of the per-partition gaps; never negative).
+        List<GroupLagSummary> summaries = new ArrayList<>();
+        for (String groupId : groupIds) {
+            long totalLag = 0;
+            Map<TopicPartition, Long> committed = committedByGroup.getOrDefault(groupId, Map.of());
+            for (Map.Entry<TopicPartition, Long> e : committed.entrySet()) {
+                Long end = endOffsets.get(e.getKey());
+                if (end != null)
+                    totalLag += Math.max(0, end - e.getValue());
+            }
+            summaries.add(new GroupLagSummary(groupId, totalLag, status.get(groupId)));
         }
         return summaries;
     }
 
-    private <V, K> ProducerFactory<K, V> buildProducerFactory(TopicConfig cfg, Optional<String> trxID) {
+    private <V, K> ProducerFactory<K, V> buildProducerFactory(TopicConfig topicCfg, String trxID) {
         brokerLifecycle.requireStarted();
-        return new DefaultKafkaProducerFactory<>(
-            ConfigProvider.buildProducerConfig(brokerLifecycle.getBootstrapServers(), cfg, trxID)
-        );
+        final String bootstrap = brokerLifecycle.getBootstrapServers();
+        Map<String, Object> props = (trxID != null)
+            ? ConfigProvider.buildTransactionalProducerConfig(bootstrap, topicCfg, trxID)
+            : ConfigProvider.buildProducerConfig(bootstrap, topicCfg);
+        return new DefaultKafkaProducerFactory<>(applyClientProperties(props));
     }
 
-    private <K, V> DefaultErrorHandler buildErrorHandler(KafkaTemplate<K, V> template, 
-                                                         long retryInterval, long retryAttempts) {
+    private DefaultErrorHandler buildErrorHandler(long retryInterval, long retryAttempts) {
         if (retryInterval <= 0)
             throw new IllegalArgumentException("Retry interval must be > 0.");
-        if (retryAttempts <= 0)
-            throw new IllegalArgumentException("Retry attempts must be > 0.");
+        if (retryAttempts < 0)
+            throw new IllegalArgumentException("Retry attempts must be >= 0.");
 
-        DeadLetterPublishingRecoverer recoverer = null;
-        if (template != null) {
-            // The template's default topic is the DLT.
-            recoverer = new DeadLetterPublishingRecoverer(
-                    template,
-                    (record, ex) -> new TopicPartition(
-                        template.getDefaultTopic(),
-                        KafkaConstants.CST_PARTITION_DLT
-                    )
-                );
+        // The DLT is resolved from the source topic of EACH record; the template is the one of that DLT.
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+            producerRecord -> this.<Object, Object>getKafkaTemplate(producerRecord.topic(), false),
+            false,
+            (record, ex) -> resolveDltPartition(record.topic())
+        );
 
-            // Preserve original record information.
-            recoverer.setAppendOriginalHeaders(true);
-            recoverer.setRetainExceptionHeader(true);
+        // Preserve original record information.
+        recoverer.setAppendOriginalHeaders(true);
+        recoverer.setRetainExceptionHeader(true);
 
-            // Verify DLT publication.
-            recoverer.setFailIfSendResultIsError(true);
-            recoverer.setThrowIfNoDestinationReturned(true);
-        }  
+        // Verify DLT publication.
+        recoverer.setFailIfSendResultIsError(true);
+
+        // No DLT for the record's topic: log and skip (do not fail the container).
+        recoverer.setThrowIfNoDestinationReturned(false);
 
         // Retry policy.
         DefaultErrorHandler errorHandler =
@@ -935,49 +1069,23 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         return errorHandler;
     }
 
-    private <K, V> ShareConsumerRecordRecoverer buildShareConsumerRecordHandler(
-        KafkaTemplate<K, V> template, long retryInterval, long retryAttempts) {
+    private TopicPartition resolveDltPartition(String sourceTopic) {
+        TopicConfig sourceCfg = getTopicRegistry().get(sourceTopic);
+        if (sourceCfg == null || sourceCfg.dltName().isEmpty()) {
+            logger.warn("No DLT registered for topic {}; the failed record is skipped.", sourceTopic);
+            return null;
+        }
+        return new TopicPartition(sourceCfg.dltName(), KafkaConstants.CST_PARTITION_DLT);
+    }
 
-        if (retryInterval <= 0)
-            throw new IllegalArgumentException("Retry interval must be > 0.");
-        if (retryAttempts <= 0)
-            throw new IllegalArgumentException("Retry attempts must be > 0.");
+    private Map<String, Object> applyClientProperties(Map<String, Object> props) {
+        clientProperties.forEach(props::putIfAbsent);
+        return props;
+    }
 
-        String dltTopic = template.getDefaultTopic();
-        if (dltTopic == null || dltTopic.isBlank())
-            throw new IllegalArgumentException("DLT topic is required.");
-
-        DeadLetterPublishingRecoverer recoverer =
-            new DeadLetterPublishingRecoverer(template, (record, ex) -> new TopicPartition(
-                dltTopic,
-                KafkaConstants.CST_PARTITION_DLT
-            )
-        );
-
-        // Preserve original record information.
-        recoverer.setAppendOriginalHeaders(true);
-        recoverer.setRetainExceptionHeader(true);
-
-        // Verify DLT publication.
-        recoverer.setFailIfSendResultIsError(true);
-        recoverer.setThrowIfNoDestinationReturned(true);
-
-        // Share Consumer recovery.
-        return (record, ex) -> {
-            try {
-                recoverer.accept(record, ex);
-                // DLT publication succeeded.
-                return AcknowledgeType.ACCEPT;
-            }
-            catch (RuntimeException publishFailure) {
-                logger.error("Failed to publish record to DLT: topic={}, partition={}, offset={}",
-                    record.topic(), record.partition(), record.offset(), publishFailure
-                );
-
-            // Make the original record available again.
-            return AcknowledgeType.RELEASE;
-            }
-        };
+    private static void restoreInterrupt(Exception ex) {
+        if (ex instanceof InterruptedException)
+            Thread.currentThread().interrupt();
     }
 
     private String getUniqueTrxID() {
@@ -985,12 +1093,12 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
     }
 
     private void close(ConsumerGroupMonitor cgm) {
-        try { cgm.stopMonitoring(); } catch (Exception ex) {
+        try { cgm.close(); } catch (Exception ex) {
             logger.warn("Exception stopping monitor:", ex);
         }
     }
-    
-    private <K, V> void close(KafkaConsumer<K, V> consumer) {
+
+    private void close(KafkaConsumer<?, ?> consumer) {
         try { consumer.wakeup(); } catch (Exception ex) {
             logger.warn("Exception wakingup consumer:", ex);
         }
@@ -999,7 +1107,7 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
         }
     }
 
-    private <K,V> void close(Producer<K, V> producer) {
+    private void close(Producer<?, ?> producer) {
         try { producer.flush(); } catch (Exception ex) {
             logger.warn("Exception flushing producer:", ex);
         }
@@ -1007,42 +1115,58 @@ public class KafkaSandbox extends AbstractTopicHandler<KafkaSandbox> implements 
             logger.warn("Exception closing producer:", ex);
         }
     }
-    
-    private <K,V> void close(KafkaTemplate<K,V> template) {
+
+    private void close(KafkaTemplate<?, ?> template) {
         try { template.flush(); } catch (Exception ex) {
             logger.warn("Exception flushing template:", ex);
         }
         try { template.destroy(); } catch (Exception ex) {
             logger.warn("Exception destroying template:", ex);
         }
+        // KafkaTemplate.destroy() does not close a factory it did not create:
+        // close it explicitly, otherwise its cached producers stay alive.
+        try {
+            if (template.getProducerFactory() instanceof DisposableBean factory)
+                factory.destroy();
+        } catch (Exception ex) {
+            logger.warn("Exception destroying producer factory:", ex);
+        }
     }
-  
-    private <K,V> void close(ConcurrentMessageListenerContainer<K,V> listener) {
+
+    private void close(ConcurrentMessageListenerContainer<?, ?> listener) {
         try { listener.stop(); } catch (Exception ex) {
             logger.warn("Exception stopping listener container:", ex);
         }
 
-        if (listener.isRunning()) // Let's the listerner drain messages.
-            try { Thread.sleep(KafkaConstants.CST_POLL_DURATION); } catch (InterruptedException ex) {
-                logger.warn("Exception waiting listener container:", ex);
+        if (listener.isRunning()) { // Let the listener drain its messages.
+            try {
+                Thread.sleep(KafkaConstants.CST_POLL_DURATION);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                logger.warn("Interrupted while waiting for listener container:", ex);
             }
+        }
 
-            try { listener.destroy(); } catch (Exception ex) {
+        try { listener.destroy(); } catch (Exception ex) {
             logger.warn("Exception destroying listener container:", ex);
         }
     }
 
-    private <K,V> void close(ShareKafkaMessageListenerContainer<K,V> listener) {
+    private void close(ShareKafkaMessageListenerContainer<?, ?> listener) {
         try { listener.stop(); } catch (Exception ex) {
             logger.warn("Exception stopping listener container:", ex);
         }
 
-        if (listener.isRunning()) // Let's the listerner drain messages.
-            try { Thread.sleep(KafkaConstants.CST_POLL_DURATION); } catch (InterruptedException ex) {
-                logger.warn("Exception waiting listener container:", ex);
+        if (listener.isRunning()) { // Let the listener drain its messages.
+            try {
+                Thread.sleep(KafkaConstants.CST_POLL_DURATION);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                logger.warn("Interrupted while waiting for listener container:", ex);
             }
+        }
 
-            try { listener.destroy(); } catch (Exception ex) {
+        try { listener.destroy(); } catch (Exception ex) {
             logger.warn("Exception destroying listener container:", ex);
         }
     }

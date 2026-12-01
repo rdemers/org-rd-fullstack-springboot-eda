@@ -36,6 +36,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.rd.fullstack.springbooteda.config.Application;
 import org.rd.fullstack.springbooteda.srv.SmartLifecycleSrv;
+import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -117,8 +118,6 @@ public class T2700_KafkaExternal_UT_Tests {
     public void topicCreatedByExternalIsVisibleFromEmbeddedTest() throws Exception {
         // CST_TOPIC_EXTERNAL was created on the shared broker by the external sandbox at start().
         // We query the broker's LIVE metadata through the EMBEDDED sandbox's AdminClient.
-        // (Note: kafkaSandbox.getTopics() reflects an in-memory set local to the embedded
-        //  broker helper and would not show topics created by another AdminClient.)
         Set<String> brokerTopics = kafkaSandbox.getAdminClient()
             .listTopics().names().get(10, TimeUnit.SECONDS);
         assertNotNull(brokerTopics);
@@ -127,60 +126,79 @@ public class T2700_KafkaExternal_UT_Tests {
         assertTrue(brokerTopics.contains(CST_TOPIC_EXTERNAL),
             "A topic created through the external sandbox must be visible on the shared broker "
             + "from the embedded sandbox's AdminClient.");
+
+        // kafkaSandbox.getTopics() now also reads the LIVE broker metadata (it used to read an
+        // in-memory set of the embedded broker helper and missed topics created elsewhere).
+        assertTrue(kafkaSandbox.getTopics().contains(CST_TOPIC_EXTERNAL),
+            "getTopics() of the embedded sandbox must see a topic created by another client.");
     }
 
     @Test
     @Order(3)
-    public void externalProducerConsumerRoundTripTest() {
+    public void externalProducerConsumerRoundTripTest() throws Exception {
         assertTrue(externalSandbox.isStarted());
 
         bSuccess = new AtomicBoolean(false);
         externalSandbox.setupMessageListener(CST_TOPIC_EXTERNAL, (record, ack) -> {
-            if (!smartLifecycleService.isRunning())
+            // Shutting down: NACK so the record is redelivered (a bare return would skip it).
+            if (!smartLifecycleService.isRunning()) {
+                ack.nack(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
                 return;
+            }
 
             logger.info("[external] received message: {}.", record.value());
             ack.acknowledge();
             bSuccess.set(true);
         });
 
-        externalSandbox
-            .getProducer(CST_TOPIC_EXTERNAL)
-            .send(new ProducerRecord<>(CST_TOPIC_EXTERNAL, "key1", "Hello from the external sandbox!"));
+        try {
+            externalSandbox
+                .getProducer(CST_TOPIC_EXTERNAL)
+                .send(new ProducerRecord<>(CST_TOPIC_EXTERNAL, "key1", "Hello from the external sandbox!"))
+                .get(10, TimeUnit.SECONDS);
 
-        Awaitility.await().atMost(Duration.ofSeconds(15)).untilTrue(bSuccess);
-        assertTrue(bSuccess.get(), "The message must be produced and consumed through the external sandbox.");
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilTrue(bSuccess);
+        } finally {
+            externalSandbox.removeMessageListener(CST_TOPIC_EXTERNAL);
+        }
     }
 
     @Test
     @Order(4)
-    public void produceExternallyConsumeEmbeddedTest() {
+    public void produceExternallyConsumeEmbeddedTest() throws Exception {
         assertTrue(externalSandbox.isStarted());
         assertTrue(kafkaSandbox.isStarted());
 
         // Same physical broker: register the interop topic in BOTH sandboxes (separate
-        // registries). The embedded sandbox creates it first (so its in-memory topic set
-        // stays consistent); the external sandbox then sees it via a live AdminClient
-        // query and skips creation (idempotent).
-        kafkaSandbox.addTopic(CST_TOPIC_INTEROP, 10, (short) 1);    // creates on the broker + tracks it
+        // registries). The first one creates it on the broker; the second one sees it through
+        // a live AdminClient query and skips creation (the order no longer matters).
+        kafkaSandbox.addTopic(CST_TOPIC_INTEROP, 10, (short) 1);    // creates on the broker
         externalSandbox.addTopic(CST_TOPIC_INTEROP, 10, (short) 1); // already exists (live) -> skip-create
 
+        // The CONSUMER is the EMBEDDED sandbox (it was the external one, so interoperability
+        // was not actually tested).
         bSuccess = new AtomicBoolean(false);
-        externalSandbox.setupMessageListener(CST_TOPIC_INTEROP, (record, ack) -> {
-            if (!smartLifecycleService.isRunning())
+        kafkaSandbox.setupMessageListener(CST_TOPIC_INTEROP, (record, ack) -> {
+            // Shutting down: NACK so the record is redelivered (a bare return would skip it).
+            if (!smartLifecycleService.isRunning()) {
+                ack.nack(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
                 return;
+            }
 
             logger.info("[embedded] received message from the external producer: {}.", record.value());
             ack.acknowledge();
             bSuccess.set(true);
         });
 
-        externalSandbox
-            .getKafkaTemplate(CST_TOPIC_INTEROP)
-            .send(CST_TOPIC_INTEROP, "key1", "Produced externally, consumed by the embedded sandbox!");
+        try {
+            externalSandbox
+                .getKafkaTemplate(CST_TOPIC_INTEROP)
+                .send(CST_TOPIC_INTEROP, "key1", "Produced externally, consumed by the embedded sandbox!")
+                .get(10, TimeUnit.SECONDS);
 
-        Awaitility.await().atMost(Duration.ofSeconds(15)).untilTrue(bSuccess);
-        assertTrue(bSuccess.get(),
-            "A message produced via the external sandbox must be consumed by the embedded sandbox.");
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilTrue(bSuccess);
+        } finally {
+            kafkaSandbox.removeMessageListener(CST_TOPIC_INTEROP);
+        }
     }
 }

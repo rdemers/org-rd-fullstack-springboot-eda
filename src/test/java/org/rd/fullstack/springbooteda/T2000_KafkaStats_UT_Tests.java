@@ -15,16 +15,24 @@
  */
 package org.rd.fullstack.springbooteda;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
+
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.common.Metric;
+import org.apache.kafka.common.MetricName;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.rd.fullstack.springbooteda.config.Application;
+import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaDashboard;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.slf4j.Logger;
@@ -36,7 +44,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @DisplayName("KAFKA toolbox, statistics demo and tests.")
 public class T2000_KafkaStats_UT_Tests {
-    private static final Logger logger = 
+    private static final Logger logger =
         LoggerFactory.getLogger(T2000_KafkaStats_UT_Tests.class);
 
     @Autowired
@@ -44,45 +52,52 @@ public class T2000_KafkaStats_UT_Tests {
 
     @Test
     @Order(1)
-    public void kafkaSandboxStatsDemoTest() {
+    public void kafkaSandboxStatsDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
-        kafkaSandbox.getBrokerMetrics().forEach((name, metric) -> {
-            logger.info("Metric: {} = {}.", name.name(), metric.metricValue());
-        });
 
+        Map<MetricName, ? extends Metric> metrics = kafkaSandbox.getBrokerMetrics();
+        assertNotNull(metrics);
+        assertFalse(metrics.isEmpty(), "The embedded broker must expose metrics.");
+        metrics.forEach((name, metric) ->
+            logger.info("Metric: {} = {}.", name.name(), metric.metricValue()));
+
+        // Wait for the result (a thenAccept() callback was never awaited: the test could end first).
         AdminClient adm = kafkaSandbox.getAdminClient();
-        adm.listTopics().names().toCompletionStage().thenAccept(names -> {
-            logger.info("Topics in Kafka Sandbox: {}.", names);
-        });
+        Set<String> names = adm.listTopics().names().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        logger.info("Topics in Kafka Sandbox: {}.", names);
+        assertTrue(names.contains(KafkaConstants.CST_TOPIC_KAFKA_REQ),
+            "The application topic must exist on the broker.");
     }
 
     @Test
     @Order(2)
-    public void kafkaSandboxDashboardServiceDemoTest() {
-
+    public void kafkaSandboxDashboardServiceDemoTest() throws Exception {
         assertTrue(kafkaSandbox.isStarted());
-        try {
-            KafkaDashboard kafkaDashboard = kafkaSandbox.getDashboardData();
 
-            logger.info("Cluster ID: {} | Nodes: {} | Controller: {}.",
-                 kafkaDashboard.clusterId(), 
-                 kafkaDashboard.brokerCount(), 
-                 kafkaDashboard.controllerNode());
+        KafkaDashboard kafkaDashboard = kafkaSandbox.getDashboardData();
+        assertNotNull(kafkaDashboard);
+        assertNotNull(kafkaDashboard.clusterId());
+        assertTrue(kafkaDashboard.brokerCount() >= 1, "At least one broker expected.");
+        assertTrue(kafkaDashboard.topics().stream()
+                       .anyMatch(t -> t.name().equals(KafkaConstants.CST_TOPIC_KAFKA_REQ)),
+            "The dashboard must list the application topic.");
 
-            kafkaDashboard.topics().forEach(topic ->
-                logger.info("Name: {} | Partitions: {} | Replication Factor: {}.",
-                    topic.name(), topic.partitions(), topic.replicationFactor()));
+        logger.info("Cluster ID: {} | Nodes: {} | Controller: {}.",
+             kafkaDashboard.clusterId(),
+             kafkaDashboard.brokerCount(),
+             kafkaDashboard.controllerNode());
 
-            kafkaDashboard.groupLagSummaries().forEach(g -> {
-                String lagAlert = g.totalLag() > 100 ? " [!]" : "";
-                logger.info("Group ID: {} | Status: {} | Total Lag: {}.",
-                    g.groupId(),
-                    g.status(),
-                    g.totalLag(),
-                    lagAlert);
-            });
-        } catch (Exception ex) {
-            fail(ex);
-        }
+        kafkaDashboard.topics().forEach(topic ->
+            logger.info("Name: {} | Partitions: {} | Replication Factor: {}.",
+                topic.name(), topic.partitions(), topic.replicationFactor()));
+
+        kafkaDashboard.groupLagSummaries().forEach(g -> {
+            String lagAlert = g.totalLag() > 100 ? " [!]" : "";
+            logger.info("Group ID: {} | Status: {} | Total Lag: {}{}.",
+                g.groupId(),
+                g.status(),
+                g.totalLag(),
+                lagAlert);
+        });
     }
  }

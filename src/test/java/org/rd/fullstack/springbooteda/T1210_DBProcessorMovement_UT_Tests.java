@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import java.math.BigDecimal;
 
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.rd.fullstack.springbooteda.config.Application;
 import org.rd.fullstack.springbooteda.dao.InventoryRepository;
 import org.rd.fullstack.springbooteda.dao.JrnEventRepository;
@@ -52,6 +54,7 @@ import org.springframework.boot.test.context.SpringBootTest;
  * - Unit tests VS integrated tests.
  */
 @SpringBootTest(classes = Application.class)
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class) // @Order is ignored without it.
 @DisplayName("Processor: the journal payload holds the executed movement.")
 public class T1210_DBProcessorMovement_UT_Tests {
 

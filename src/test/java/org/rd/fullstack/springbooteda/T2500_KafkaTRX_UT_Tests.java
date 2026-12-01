@@ -67,28 +67,33 @@ public class T2500_KafkaTRX_UT_Tests {
 
         // Setup message listener.
         requestCount = new AtomicInteger(0);
-        kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, "group-" + UUID.randomUUID(), (record, ack) -> {
+        final String groupId = "T2500-group-" + UUID.randomUUID();
+        kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, groupId, (record, ack) -> {
             logger.info("Received message: {}.", record.value());
             ack.acknowledge();
             requestCount.incrementAndGet();
         });
 
-        // Send messages in a transaction.
-        template.executeInTransaction(kt -> {
-            kt.send(CST_TOPIC_NAME, "key1", "message 1");
-            kt.send(CST_TOPIC_NAME, "key2", "message 2");
-            kt.send(CST_TOPIC_NAME, "key3", "message 3");
-            kt.send(CST_TOPIC_NAME, "key4", "message 4");
-            return null;
-        });
+        try {
+            // Send messages in a transaction (committed, or aborted on exception, by executeInTransaction).
+            template.executeInTransaction(kt -> {
+                kt.send(CST_TOPIC_NAME, "key1", "message 1");
+                kt.send(CST_TOPIC_NAME, "key2", "message 2");
+                kt.send(CST_TOPIC_NAME, "key3", "message 3");
+                kt.send(CST_TOPIC_NAME, "key4", "message 4");
+                return null;
+            });
 
-        // Wait until all messages are processed or timeout.
-        await()
-            .atMost(10, TimeUnit.SECONDS)
-            .until(() -> requestCount.get() == CST_NBR_REQUEST_COUNT);
+            // Wait until all messages are processed or timeout.
+            await()
+                .atMost(10, TimeUnit.SECONDS)
+                .until(() -> requestCount.get() >= CST_NBR_REQUEST_COUNT);
 
-        // Assert all requests processed.
-        assertEquals(CST_NBR_REQUEST_COUNT, requestCount.get());
+            // Assert all requests processed.
+            assertEquals(CST_NBR_REQUEST_COUNT, requestCount.get());
+        } finally {
+            kafkaSandbox.removeMessageListener(CST_TOPIC_NAME, groupId);
+        }
     }
 
     @Test
@@ -102,29 +107,40 @@ public class T2500_KafkaTRX_UT_Tests {
 
         // Setup message listener.
         requestCount = new AtomicInteger(0);
-        kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, "group-" + UUID.randomUUID(), (record, ack) -> {
+        final String groupId = "T2500-group-" + UUID.randomUUID();
+        kafkaSandbox.setupMessageListener(CST_TOPIC_NAME, groupId, (record, ack) -> {
             logger.info("Received message: {}.", record.value());
             ack.acknowledge();
             requestCount.incrementAndGet();
         });
 
-        // Get Kafka producer.
-        Producer<String, String> producer =
-                kafkaSandbox.getProducer(CST_TOPIC_NAME, true);
+        try {
+            // Dedicated transactional producer (a transactional producer must not be shared between
+            // threads; the cached one from getProducer(topic, true) is shared). Closed at the end.
+            try (Producer<String, String> producer = kafkaSandbox.createProducer(CST_TOPIC_NAME, true)) {
+                producer.beginTransaction();
+                try {
+                    producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key1", "message 1"));
+                    producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key2", "message 2"));
+                    producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key3", "message 3"));
+                    producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key4", "message 4"));
+                    producer.commitTransaction();
+                } catch (RuntimeException ex) {
+                    // Never leave the producer stuck in an open transaction.
+                    producer.abortTransaction();
+                    throw ex;
+                }
+            }
 
-        producer.beginTransaction();
-        producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key1", "message 1"));
-        producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key2", "message 2"));
-        producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key3", "message 3"));
-        producer.send(new ProducerRecord<>(CST_TOPIC_NAME, "key4", "message 4"));
-        producer.commitTransaction();
+            // Wait until all messages are processed or timeout.
+            await()
+                .atMost(10, TimeUnit.SECONDS)
+                .until(() -> requestCount.get() >= CST_NBR_REQUEST_COUNT);
 
-        // Wait until all messages are processed or timeout.
-        await()
-            .atMost(10, TimeUnit.SECONDS)
-            .until(() -> requestCount.get() == CST_NBR_REQUEST_COUNT);
-
-        // Assert all requests processed.
-        assertEquals(CST_NBR_REQUEST_COUNT, requestCount.get());
+            // Assert all requests processed.
+            assertEquals(CST_NBR_REQUEST_COUNT, requestCount.get());
+        } finally {
+            kafkaSandbox.removeMessageListener(CST_TOPIC_NAME, groupId);
+        }
     }
  }

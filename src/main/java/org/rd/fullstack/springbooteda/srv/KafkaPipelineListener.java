@@ -94,6 +94,13 @@ public class KafkaPipelineListener {
 
             @Override
             public void recovered(ConsumerRecord<?, ?> record, Exception ex) {
+                // The error handler is shared by every container of the default factory:
+                // only the records of the pipeline topic are pipeline errors.
+                if (!KafkaConstants.CST_TOPIC_KAFKA_REQ.equals(record.topic())) {
+                    logger.debug("Recovered record of topic {} ignored by the pipeline counters.", record.topic());
+                    return;
+                }
+
                 // During shutdown, do not count this as a processing error: the record was
                 // not genuinely processed, and it will be redelivered after restart.
                 if (!smartLifecycleSrv.isRunning()) {

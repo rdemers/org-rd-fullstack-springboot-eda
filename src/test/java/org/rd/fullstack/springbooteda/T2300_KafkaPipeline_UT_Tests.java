@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +40,7 @@ import org.rd.fullstack.springbooteda.dto.Request;
 import org.rd.fullstack.springbooteda.srv.DataGeneratorSrv;
 import org.rd.fullstack.springbooteda.srv.SmartLifecycleSrv;
 import org.rd.fullstack.springbooteda.util.JsonMapper;
+import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,6 +88,10 @@ public class T2300_KafkaPipeline_UT_Tests {
         // Create topics.
         kafkaSandbox.addTopic(CST_REQUEST_TOPIC, 10, (short) 1);
 
+        // Our meters: created BEFORE the listener starts (it reads them from its own threads).
+        requestCount = new AtomicInteger(0);
+        sendExceptions = new ConcurrentLinkedQueue<>();
+
         // Kafka stuff & msgCount/latch (see this::processPipeline).
         KafkaTemplate<String, String> template = kafkaSandbox.getKafkaTemplate(CST_REQUEST_TOPIC);
         kafkaSandbox.setupMessageListener(
@@ -93,35 +99,37 @@ public class T2300_KafkaPipeline_UT_Tests {
             this::processPipeline
         );
 
-        // Prepare requests.
-        dataGenerator.genRandomRequest(CST_NBR_REQUEST, CST_NBR_QTY, true);
-        showRequestState();
+        try {
+            // Prepare requests.
+            dataGenerator.genRandomRequest(CST_NBR_REQUEST, CST_NBR_QTY, true);
+            showRequestState();
 
-        // Prepare inventories.
-        dataGenerator.genRandomInventory(CST_NBR_INV_QTY, true);
-        showInventoryState();
+            // Prepare inventories.
+            dataGenerator.genRandomInventory(CST_NBR_INV_QTY, true);
+            showInventoryState();
 
-        // Our meters.
-        requestCount = new AtomicInteger(0);
-        sendExceptions = new ConcurrentLinkedQueue<>();
+            // Send requests.
+            sendRequests(template, CST_REQUEST_TOPIC);
 
-        // Send requests.
-        sendRequests(template, CST_REQUEST_TOPIC);
+            // Wait until all messages are processed or timeout.
+            // ">=": a duplicate (redelivery after a rebalance) must fail on the assertEquals below
+            // with a clear message, not as a timeout.
+            await().atMost(40, TimeUnit.SECONDS).until(() -> requestCount.get() >= CST_NBR_REQUEST);
 
-        // Wait until all messages are processed or timeout.
-        await().atMost(40, TimeUnit.SECONDS).until(() -> requestCount.get() == CST_NBR_REQUEST);
+            // Assert no send errors.
+            assertTrue(sendExceptions.isEmpty(), "Errors during sending: " + sendExceptions);
 
-        // Assert no send errors.
-        assertTrue(sendExceptions.isEmpty(), "Errors during sending: " + sendExceptions);
+            // Assert all requests processed.
+            assertEquals(CST_NBR_REQUEST, requestCount.get());
 
-        // Assert all requests processed.
-        assertEquals(CST_NBR_REQUEST, requestCount.get());
+            // Show state requests.
+            showRequestState();
 
-        // Show state requests.
-        showRequestState();
-
-        // Show inventories.
-        showInventoryState();
+            // Show inventories.
+            showInventoryState();
+        } finally {
+            kafkaSandbox.removeMessageListener(CST_REQUEST_TOPIC);
+        }
     }
 
     private void sendRequests(KafkaTemplate<String, String> template, String topic) {
@@ -181,8 +189,11 @@ public class T2300_KafkaPipeline_UT_Tests {
     }
 
     private void processPipeline(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
-        if (!smartLifecycleService.isRunning()) 
+        // Shutting down: NACK so the record is redelivered (a bare return would skip it).
+        if (!smartLifecycleService.isRunning()) {
+            acknowledgment.nack(Duration.ofMillis(KafkaConstants.CST_POLL_DURATION));
             return;
+        }
 
         logger.info(
             "PIPELINE OUTPUT - Thread={} - Message received: partition={}, offset={}, value={}.",

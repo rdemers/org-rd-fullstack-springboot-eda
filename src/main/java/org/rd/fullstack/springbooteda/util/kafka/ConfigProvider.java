@@ -40,8 +40,29 @@ public class ConfigProvider {
         return buildProducerConfig(bootstrapServers, tc, Optional.empty());
     }
 
+    /**
+     * Builds a transactional producer configuration.
+     *
+     * @param transactionalId the transactional id (must not be blank). Note: to benefit from
+     *        zombie fencing across restarts, the id must be STABLE for a given logical producer;
+     *        a random id (as used by the sandbox) only gives atomic writes.
+     */
+    public static Map<String, Object> buildTransactionalProducerConfig(String bootstrapServers, TopicConfig tc,
+                                                                       String transactionalId) {
+        Objects.requireNonNull(transactionalId, "transactionalId must not be null.");
+        if (transactionalId.isBlank())
+            throw new IllegalArgumentException("transactionalId must not be blank.");
+        return buildProducerConfig(bootstrapServers, tc, Optional.of(transactionalId));
+    }
+
+    /**
+     * @deprecated {@code Optional} is not meant to be used as a parameter type; use
+     *             {@link #buildProducerConfig(String, TopicConfig)} or
+     *             {@link #buildTransactionalProducerConfig(String, TopicConfig, String)}.
+     */
+    @Deprecated
     public static Map<String, Object> buildProducerConfig(String bootstrapServers, TopicConfig tc, Optional<String> trxID) {
-        
+
         Objects.requireNonNull(bootstrapServers, "bootstrapServers must not be null.");
         Objects.requireNonNull(trxID, "trxID must not be null (use Optional.empty()).");
 

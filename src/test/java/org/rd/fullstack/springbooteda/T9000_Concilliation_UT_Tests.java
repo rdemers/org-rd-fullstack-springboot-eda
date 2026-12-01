@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-import org.junit.Ignore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
@@ -52,7 +51,8 @@ import org.rd.fullstack.springbooteda.util.EventType;
 import org.rd.fullstack.springbooteda.util.JsonMapper;
 import org.rd.fullstack.springbooteda.util.Result;
 
-// Needs to be refactored...
+// Needs to be refactored: the expected findings are commented out, so these tests assert
+// (almost) nothing. JUnit 4 @Ignore had no effect under Jupiter: replaced by @Disabled.
 @DisplayName("Testing the internal conciliation.")
 @Disabled 
 public class T9000_Concilliation_UT_Tests {
@@ -146,7 +146,7 @@ public class T9000_Concilliation_UT_Tests {
     }
 
     @Test
-    @Ignore ("The DLT is unreadable, so the payload cannot be read; the conciliation cannot continue.")
+    @Disabled ("The DLT is unreadable, so the payload cannot be read; the conciliation cannot continue.")
     @DisplayName("Missing batch file, missing transaction and orphan are reported; a DLT'd transaction is not.")
     void batchFile() throws Exception {
         addEvent("E1", payload("10.00", "-5.00", "5.00", 10, -2, 8), Result.EXECUTED);
@@ -163,7 +163,7 @@ public class T9000_Concilliation_UT_Tests {
     }
 
     @Test
-    @Ignore ("The DLT is unreadable, so the payload cannot be read; the conciliation cannot continue.")
+    @Disabled ("The DLT is unreadable, so the payload cannot be read; the conciliation cannot continue.")
     @DisplayName("A broken balance/inventory chain or a final mismatch is reported.")
     void replay() throws Exception {
         addEvent("E1", payload("10.00", "-5.00", "5.00", 10, -2, 8), Result.EXECUTED);
@@ -178,7 +178,7 @@ public class T9000_Concilliation_UT_Tests {
     }
 
     @Test
-    @Ignore ("The DLT is unreadable, so the payload cannot be read; the conciliation cannot continue.")
+    @Disabled ("The DLT is unreadable, so the payload cannot be read; the conciliation cannot continue.")
     @DisplayName("An unreadable DLT is a warning, not a failure; a legacy hash payload is an error.")
     void dltAndPayload() throws Exception {
         addEvent("E1", "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", Result.EXECUTED);

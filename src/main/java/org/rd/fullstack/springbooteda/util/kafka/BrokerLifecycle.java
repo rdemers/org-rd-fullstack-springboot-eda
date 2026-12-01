@@ -15,12 +15,20 @@
  */
 package org.rd.fullstack.springbooteda.util.kafka;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.Metric;
 import org.apache.kafka.common.MetricName;
+import org.apache.kafka.common.errors.TopicExistsException;
 
 /**
  * Strategy interface for Kafka broker lifecycle management.
@@ -56,5 +64,75 @@ interface BrokerLifecycle {
     default Map<MetricName, ? extends Metric> getBrokerMetrics() {
         throw new UnsupportedOperationException(
             "getBrokerMetrics() is not supported by this BrokerLifecycle implementation.");
+    }
+
+    /**
+     * Synchronizes a topic (and its DLT) with the broker, using its LIVE metadata.
+     * Missing topics are created only if {@code createMissing} is true, otherwise an
+     * {@link IllegalStateException} is thrown. A topic created concurrently by another
+     * client ({@link TopicExistsException}) is treated as a success.
+     */
+    static void syncTopic(AdminClient adminClient, TopicConfig topicConfig, boolean createMissing) {
+        try {
+            Set<String> existingTopics = adminClient.listTopics().names()
+                .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            List<NewTopic> toCreate = new ArrayList<>();
+            List<String>   wanted   = new ArrayList<>();
+            wanted.add(topicConfig.name());
+            if (!topicConfig.dltName().isEmpty())
+                wanted.add(topicConfig.dltName());
+
+            for (String topic : wanted) {
+                if (existingTopics.contains(topic))
+                    continue;
+                if (!createMissing)
+                    throw new IllegalStateException("Topic '" + topic + "' does not exist on the broker " +
+                                                    "and autoCreateTopic is false.");
+                toCreate.add(new NewTopic(topic, topicConfig.partitions(), topicConfig.replicas()));
+            }
+
+            if (toCreate.isEmpty())
+                return;
+
+            for (Map.Entry<String, KafkaFuture<Void>> entry : adminClient.createTopics(toCreate).values().entrySet()) {
+                try {
+                    entry.getValue().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } catch (ExecutionException ex) {
+                    if (!(ex.getCause() instanceof TopicExistsException))
+                        throw ex;
+                    // Created concurrently by another client: nothing to do.
+                }
+            }
+
+            // In KRaft, createTopics() completes once the CONTROLLER has committed the topics, but
+            // the broker metadata (seen by listTopics/producers/consumers) is updated asynchronously.
+            // Wait until the new topics are visible, so that the caller can use them right away.
+            awaitTopicsVisible(adminClient, toCreate.stream().map(NewTopic::name).toList());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while synchronising topic '" + topicConfig.name() + "'.", ex);
+        } catch (ExecutionException | TimeoutException ex) {
+            throw new IllegalStateException("Failed to synchronise topic '" + topicConfig.name() + "' with the broker.", ex);
+        }
+    }
+
+    /** Polls the broker metadata until every topic is listed (bounded by CST_ADMIN_TIMEOUT_SECONDS). */
+    private static void awaitTopicsVisible(AdminClient adminClient, List<String> topics)
+            throws InterruptedException, ExecutionException, TimeoutException {
+
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS);
+        while (true) {
+            Set<String> visible = adminClient.listTopics().names()
+                .get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (visible.containsAll(topics))
+                return;
+
+            if (System.nanoTime() > deadline)
+                throw new TimeoutException("Topics not visible in the broker metadata after "
+                    + KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS + " s: " + topics);
+
+            Thread.sleep(50);
+        }
     }
 }

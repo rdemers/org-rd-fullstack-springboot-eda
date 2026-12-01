@@ -50,7 +50,7 @@ public class KafkaConstants {
     public static final int    CST_MAX_POLL_RECORDS = 10; // Max records per poll (bounds batch vs. max.poll.interval.ms).
 
     public static final long   CST_RETRY_INTERVAL = 250;  // Retry interval in milliseconds.
-    public static final long   CST_RETRY_ATTEMPTS = 1;    // Number of retry attempts (1 retry = 2 attempts total).
+    public static final long   CST_RETRY_ATTEMPTS = 1;    // Number of consumer retries (1 retry = 2 attempts total, 0 = no retry).
     public static final long   CST_POLL_DURATION  = 500;  // Poll duration in milliseconds.
 
     public static final String CST_NO_DLT = "";           // Means no Dead Letter Topic.
@@ -75,7 +75,14 @@ public class KafkaConstants {
 
     public static final int CST_ADMIN_CLOSE_TIMEOUT_SECONDS = 5;
     public static final int CST_ADMIN_TIMEOUT_SECONDS       = 10; // Bound for blocking AdminClient futures.
-    public static final int CST_POLL_TIMEOUT_MS             = 1;
+
+    // The broker accepts a share-group config change before the share coordinator applies it.
+    // Grace delay used by KafkaSandbox.configureShareGroupOffsetReset() (EmbeddedKafkaKraftBroker workaround).
+    public static final int CST_SHARE_GROUP_CONFIG_PROPAGATION_MS = 2000;
+
+    // Embedded broker retention. Kafka default (7 days): a shorter value silently purges
+    // the DLTs read by the conciliation while the application is running.
+    public static final int CST_EMBEDDED_LOG_RETENTION_HOURS = 168;
 
     public static final String CST_CONSUMER_GROUP_MONITOR = "consumer-group-monitor";
 

@@ -35,8 +35,9 @@ public record TopicConfig (
         int partitions,     // Number of partitions for the topic.
         short replicas,     // Number of replicas for the topic.
       
-        long retryAttempts, // Number of times to retry sending a message.
-        long retryInterval, // Milliseconds to wait before retrying a failed message.
+        long retryAttempts, // Consumer side: number of RETRIES after the first failed delivery
+                            // (FixedBackOff semantics: 0 = no retry, 1 = 2 attempts in total).
+        long retryInterval, // Consumer side: milliseconds to wait between two delivery attempts.
 
         Class<? extends Serializer<?>> keySerializer,
         Class<? extends Serializer<?>> valueSerializer,
@@ -56,22 +57,29 @@ public record TopicConfig (
         if (isReservedTopicName(name))
             throw new IllegalArgumentException("Topic name is reserved: " + name);
 
-        if (!name.matches("[a-zA-Z0-9._-]+"))
-            throw new IllegalArgumentException("Invalid Kafka topic name.");
+        if (!isValidTopicName(name))
+            throw new IllegalArgumentException("Invalid Kafka topic name: " + name);
 
-        if (!dltName.isBlank()) { // If DLT name is provided.
+        // Normalize: a blank DLT name means "no DLT".
+        if (dltName.isBlank())
+            dltName = KafkaConstants.CST_NO_DLT;
+
+        if (!dltName.isEmpty()) { // If DLT name is provided.
+            if (dltName.equals(name))
+                throw new IllegalArgumentException("Source topic and DLT must be different: " + name);
+
             if (isReservedTopicName(dltName))
                 throw new IllegalArgumentException("Topic name is reserved: " + dltName);
 
-            if (!dltName.matches("[a-zA-Z0-9._-]+"))
-                throw new IllegalArgumentException("Invalid Kafka DLT name.");
+            if (!isValidTopicName(dltName))
+                throw new IllegalArgumentException("Invalid Kafka DLT name: " + dltName);
         }
 
         if (retryInterval <= 0)
             throw new IllegalArgumentException("Retry interval must be > 0.");
 
-        if (retryAttempts <= 0)
-            throw new IllegalArgumentException("Retry attempts must be > 0.");
+        if (retryAttempts < 0)
+            throw new IllegalArgumentException("Retry attempts must be >= 0.");
 
         if (partitions <= 0)
             throw new IllegalArgumentException("Partitions must be > 0.");
@@ -107,6 +115,14 @@ public record TopicConfig (
 
     public boolean hasExtraConsumerProps() {
         return !extraConsumerProps.isEmpty();
+    }
+
+    /** Kafka rules: [a-zA-Z0-9._-], at most 249 characters, and neither "." nor "..". */
+    public static boolean isValidTopicName(String topicName) {
+        return topicName != null
+            && topicName.length() <= 249
+            && !topicName.equals(".") && !topicName.equals("..")
+            && topicName.matches("[a-zA-Z0-9._-]+");
     }
 
     public static boolean isReservedTopicName(String topicName) {
