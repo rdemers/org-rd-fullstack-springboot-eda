@@ -41,6 +41,7 @@ import org.rd.fullstack.springbooteda.dto.EventMessage;
 import org.rd.fullstack.springbooteda.dto.PipelineContext;
 import org.rd.fullstack.springbooteda.dto.StatsContext;
 import org.rd.fullstack.springbooteda.dto.Request;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.JsonMapper;
 import org.rd.fullstack.springbooteda.util.PipelineState;
 import org.rd.fullstack.springbooteda.util.Result;
@@ -219,8 +220,8 @@ public class PipelineSrv {
         //    "replay-id" header (one UUID for the whole batch).
         final PipelineContext context  = getPipelineContext();
         final boolean         flink    = Boolean.TRUE.equals(context.getFlink());
-        final String          target   = flink ? KafkaConstants.CST_TOPIC_FLINK_REQ
-                                               : KafkaConstants.CST_TOPIC_KAFKA_REQ;
+        final String          target   = flink ? Constants.CST_TOPIC_FLINK_REQ
+                                               : Constants.CST_TOPIC_KAFKA_REQ;
 
         MessageDigest digest = MessageDigest.getInstance("SHA-1");
         EventHeader header   = new EventHeader(null, "1.0", null, null);
@@ -283,8 +284,8 @@ public class PipelineSrv {
             logger.info("Purged the journal of prior records because this is not a replay.");
 
             // A next version will replay DLT messages. To be completed.
-            kafkaSandbox.flushDLTForTopic(KafkaConstants.CST_TOPIC_KAFKA_REQ);
-            kafkaSandbox.flushDLTForTopic(KafkaConstants.CST_TOPIC_FLINK_REQ);
+            kafkaSandbox.flushDLTForTopic(Constants.CST_TOPIC_KAFKA_REQ);
+            kafkaSandbox.flushDLTForTopic(Constants.CST_TOPIC_FLINK_REQ);
             logger.info("Purged the DLT topic(s).");
         }
 

@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.rd.fullstack.springbooteda.config.Application;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaDashboard;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
@@ -65,7 +66,7 @@ public class T2000_KafkaStats_UT_Tests {
         AdminClient adm = kafkaSandbox.getAdminClient();
         Set<String> names = adm.listTopics().names().get(KafkaConstants.CST_ADMIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         logger.info("Topics in Kafka Sandbox: {}.", names);
-        assertTrue(names.contains(KafkaConstants.CST_TOPIC_KAFKA_REQ),
+        assertTrue(names.contains(Constants.CST_TOPIC_KAFKA_REQ),
             "The application topic must exist on the broker.");
     }
 
@@ -79,7 +80,7 @@ public class T2000_KafkaStats_UT_Tests {
         assertNotNull(kafkaDashboard.clusterId());
         assertTrue(kafkaDashboard.brokerCount() >= 1, "At least one broker expected.");
         assertTrue(kafkaDashboard.topics().stream()
-                       .anyMatch(t -> t.name().equals(KafkaConstants.CST_TOPIC_KAFKA_REQ)),
+                       .anyMatch(t -> t.name().equals(Constants.CST_TOPIC_KAFKA_REQ)),
             "The dashboard must list the application topic.");
 
         logger.info("Cluster ID: {} | Nodes: {} | Controller: {}.",

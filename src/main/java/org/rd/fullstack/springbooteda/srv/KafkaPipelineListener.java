@@ -18,6 +18,7 @@ package org.rd.fullstack.springbooteda.srv;
 import java.time.Duration;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -96,7 +97,7 @@ public class KafkaPipelineListener {
             public void recovered(ConsumerRecord<?, ?> record, Exception ex) {
                 // The error handler is shared by every container of the default factory:
                 // only the records of the pipeline topic are pipeline errors.
-                if (!KafkaConstants.CST_TOPIC_KAFKA_REQ.equals(record.topic())) {
+                if (!Constants.CST_TOPIC_KAFKA_REQ.equals(record.topic())) {
                     logger.debug("Recovered record of topic {} ignored by the pipeline counters.", record.topic());
                     return;
                 }
@@ -127,8 +128,8 @@ public class KafkaPipelineListener {
     // processor directly (see FlinkService.processFromFlink()), so NO record flows through
     // this listener in that mode. Both paths share the same per-record handling (PipelineSrv.handle()).
     @KafkaListener(id = KafkaConstants.CST_LISTENER_PROCESSOR,
-                  topics = KafkaConstants.CST_TOPIC_KAFKA_REQ,
-                  groupId = KafkaConstants.CST_TOPIC_GROUP,
+                  topics = Constants.CST_TOPIC_KAFKA_REQ,
+                  groupId = Constants.CST_TOPIC_GROUP,
                   containerFactory = "kafkaListenerContainerFactory")
     public void listen(ConsumerRecord<String, String> record, Acknowledgment ack,
                 @Header(KafkaHeaders.RECEIVED_TOPIC)     String topic,

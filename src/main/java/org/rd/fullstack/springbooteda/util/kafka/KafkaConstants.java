@@ -22,9 +22,6 @@ public class KafkaConstants {
 
     public static final String  CST_NONE = "<none>";
 
-    public static final String  CST_TOPIC_GROUP     = "APP-Topic-Group";
-    public static final String  CST_TOPIC_KAFKA_REQ = "APP-Kafka-Requests";
-    public static final String  CST_TOPIC_FLINK_REQ = "APP-Flink-requests";
     // Carries the failure cause on records the Flink sink routes to the Dead Letter Topic.
     public static final String  CST_HEADER_FLINK_DLT_CAUSE = "flink-dlt-cause";
 
@@ -34,11 +31,6 @@ public class KafkaConstants {
 
     // Explicit @KafkaListener id so the container can be looked up in the
     // KafkaListenerEndpointRegistry to be paused/resumed at runtime.
-
-    // Not used in this version, but kept for future use.
-    //public static final String  CST_LISTENER_PROCESSOR_BRONZE = "request-bronze-processor-v1";
-    //public static final String  CST_LISTENER_PROCESSOR_SILVER = "request-silver-processor-v1";
-    //public static final String  CST_LISTENER_PROCESSOR_GOLD   = "request-gold-processor-v1";
 
     public static final int    CST_NBR_CLUSTERS_DEFAULT            = 1;   // NEVER change this value for this version.
     public static final int    CST_NBR_CLUSTERS_PARTITIONS_DEFAULT = 128; // Kafka cluster partitions.

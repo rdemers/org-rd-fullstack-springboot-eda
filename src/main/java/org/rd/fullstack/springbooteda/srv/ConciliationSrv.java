@@ -84,6 +84,7 @@ import org.rd.fullstack.springbooteda.dto.Inventory;
 import org.rd.fullstack.springbooteda.dto.JrnEvent;
 import org.rd.fullstack.springbooteda.dto.Person;
 import org.rd.fullstack.springbooteda.dto.Request;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.JsonMapper;
 import org.rd.fullstack.springbooteda.util.Result;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
@@ -224,7 +225,7 @@ public class ConciliationSrv {
         // Dedicated consumer, closed at the end: KafkaConsumer is not thread-safe, and the cached
         // one (getConsumer) was shared by every concurrent conciliation request.
         try (KafkaConsumer<String, String> consumer =
-                 kafkaSandbox.createConsumer(null, KafkaConstants.CST_TOPIC_KAFKA_REQ)) {
+                 kafkaSandbox.createConsumer(null, Constants.CST_TOPIC_KAFKA_REQ)) {
             readDlts(consumer, dlt);
         }
     }

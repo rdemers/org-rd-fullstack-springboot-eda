@@ -49,6 +49,7 @@ import org.apache.flink.streaming.api.graph.StreamGraph;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.internals.RecordHeader;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.flink.FlinkSandbox;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
@@ -250,8 +251,8 @@ public class FlinkSrv {
 
         KafkaSource<String> source = KafkaSource.<String>builder()
                 .setBootstrapServers(kafkaSandbox.getBootstrapServers())
-                .setTopics(KafkaConstants.CST_TOPIC_FLINK_REQ)
-                .setGroupId(KafkaConstants.CST_TOPIC_GROUP)
+                .setTopics(Constants.CST_TOPIC_FLINK_REQ)
+                .setGroupId(Constants.CST_TOPIC_GROUP)
                 .setStartingOffsets(OffsetsInitializer.earliest())
                 .setValueOnlyDeserializer(new SimpleStringSchema())
                 .setProperty( // Exclude uncommitted and aborted Kafka transactional records.
@@ -260,7 +261,7 @@ public class FlinkSrv {
                 )
                 .build();
 
-        env.fromSource(source, WatermarkStrategy.noWatermarks(), KafkaConstants.CST_TOPIC_FLINK_REQ).sinkTo(new ProcessorSink());
+        env.fromSource(source, WatermarkStrategy.noWatermarks(), Constants.CST_TOPIC_FLINK_REQ).sinkTo(new ProcessorSink());
 
         try {
             StreamGraph streamGraph = env.getStreamGraph();
@@ -342,7 +343,7 @@ public class FlinkSrv {
      * attached as a record header for inspection.
      */
     private void sendToFlinkDlt(String value, Exception cause) throws IOException {
-        final String dlt = KafkaConstants.CST_TOPIC_FLINK_REQ + KafkaConstants.CST_TOPIC_DLT_POSTFIX;
+        final String dlt = Constants.CST_TOPIC_FLINK_REQ + KafkaConstants.CST_TOPIC_DLT_POSTFIX;
         KafkaTemplate<String, String> template = kafkaSandbox.getKafkaTemplate(dlt, false);
 
         final List<org.apache.kafka.common.header.Header> headers = new ArrayList<>();

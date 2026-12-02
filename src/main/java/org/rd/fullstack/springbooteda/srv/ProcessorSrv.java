@@ -34,6 +34,7 @@ import org.rd.fullstack.springbooteda.dto.JrnEvent;
 import org.rd.fullstack.springbooteda.dto.Person;
 import org.rd.fullstack.springbooteda.dto.Product;
 import org.rd.fullstack.springbooteda.dto.Request;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.EventType;
 import org.rd.fullstack.springbooteda.util.JsonMapper;
 import org.rd.fullstack.springbooteda.util.Operation;
@@ -360,7 +361,7 @@ public class ProcessorSrv {
         final String replayId  = header.getReplayId();
 
         // Check if the event is already processed.
-        Optional<JrnEvent> optJrnEvent = jrnEventRepository.findByConsumerIdAndEventId(KafkaConstants.CST_TOPIC_GROUP, eventId);
+        Optional<JrnEvent> optJrnEvent = jrnEventRepository.findByConsumerIdAndEventId(Constants.CST_TOPIC_GROUP, eventId);
         final JrnEvent jrnEvent;
         switch (replayId) {
             case KafkaConstants.CST_NONE:
@@ -377,7 +378,7 @@ public class ProcessorSrv {
                     // New event, create a new jrn-event record.
                     jrnEvent = new JrnEvent();
                     jrnEvent.setEventId(eventId);
-                    jrnEvent.setConsumerId(KafkaConstants.CST_TOPIC_GROUP);
+                    jrnEvent.setConsumerId(Constants.CST_TOPIC_GROUP);
                     jrnEvent.setBatchId(header.getBatchId());
                     jrnEvent.setPayload(KafkaConstants.CST_NONE);
                     jrnEvent.setEventType(EventType.PROCESSING_REQUESTED);

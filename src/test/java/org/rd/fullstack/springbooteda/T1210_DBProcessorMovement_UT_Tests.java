@@ -41,6 +41,7 @@ import org.rd.fullstack.springbooteda.dto.Product;
 import org.rd.fullstack.springbooteda.dto.Request;
 import org.rd.fullstack.springbooteda.srv.ConciliationSrv.Payload;
 import org.rd.fullstack.springbooteda.srv.ProcessorSrv;
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.JsonMapper;
 import org.rd.fullstack.springbooteda.util.Operation;
 import org.rd.fullstack.springbooteda.util.Result;
@@ -101,7 +102,7 @@ public class T1210_DBProcessorMovement_UT_Tests {
                                 BigDecimal cBegin, BigDecimal cOp, BigDecimal cEnd, 
                                 long iBegin, long iOp, long iEnd) {
         
-        JrnEvent event = jrnEventRepository.findByConsumerIdAndEventId(KafkaConstants.CST_TOPIC_GROUP, eventId).orElseThrow();
+        JrnEvent event = jrnEventRepository.findByConsumerIdAndEventId(Constants.CST_TOPIC_GROUP, eventId).orElseThrow();
         assertEquals(Result.EXECUTED, event.getResult());
 
         Payload p = JsonMapper.readFromJson(event.getPayload(), Payload.class);

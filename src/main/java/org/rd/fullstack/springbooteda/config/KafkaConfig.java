@@ -15,6 +15,7 @@
  */
 package org.rd.fullstack.springbooteda.config;
 
+import org.rd.fullstack.springbooteda.util.Constants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaConstants;
 import org.rd.fullstack.springbooteda.util.kafka.KafkaSandbox;
 import org.springframework.beans.factory.annotation.Value;
@@ -52,12 +53,12 @@ public class KafkaConfig {
         return KafkaSandbox.builder()
             .clusters(clusters)
             .clusterPartitions(clusterPartitions)
-            .addTopic(KafkaConstants.CST_TOPIC_KAFKA_REQ, 
-                      KafkaConstants.CST_TOPIC_KAFKA_REQ+KafkaConstants.CST_TOPIC_DLT_POSTFIX, 
+            .addTopic(Constants.CST_TOPIC_KAFKA_REQ, 
+                      Constants.CST_TOPIC_KAFKA_REQ+KafkaConstants.CST_TOPIC_DLT_POSTFIX, 
                       KafkaConstants.CST_NBR_TOPICS_PARTITIONS, 
                       (short) 1) // Replicas must be 1 for the sandbox.
-            .addTopic(KafkaConstants.CST_TOPIC_FLINK_REQ,
-                      KafkaConstants.CST_TOPIC_FLINK_REQ+KafkaConstants.CST_TOPIC_DLT_POSTFIX,
+            .addTopic(Constants.CST_TOPIC_FLINK_REQ,
+                      Constants.CST_TOPIC_FLINK_REQ+KafkaConstants.CST_TOPIC_DLT_POSTFIX,
                       KafkaConstants.CST_NBR_TOPICS_PARTITIONS, 
                       (short) 1) // Replicas must be 1 for the sandbox.
             .concurrency(concurrency)
@@ -116,12 +117,12 @@ public class KafkaConfig {
     // factory-wide handler never routes the failures of another topic to APP-Kafka-Requests-dlt.
     @Bean
     DefaultErrorHandler errorHandler() {
-        return kafkaSandbox().getErrorHandler(KafkaConstants.CST_TOPIC_KAFKA_REQ);
+        return kafkaSandbox().getErrorHandler(Constants.CST_TOPIC_KAFKA_REQ);
     }
 
     @Bean
     ShareConsumerRecordRecoverer shareConsumerRecordHandler() {
-        return kafkaSandbox().getShareConsumerRecordHandler(KafkaConstants.CST_TOPIC_KAFKA_REQ);
+        return kafkaSandbox().getShareConsumerRecordHandler(Constants.CST_TOPIC_KAFKA_REQ);
     }
 
     //
