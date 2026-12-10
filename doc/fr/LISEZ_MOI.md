@@ -71,6 +71,7 @@ Références de support:
 * [Datamesh/DataFabric](./datamesh_datafabric.md)
 * [Rapports d'inventaire exemple](./rapports.md)
 * [Guides docker](./guides_docker.md)
+* [Guide de l'agent IA](./guide_agent_ia.md)
 * [Présentation powerpoint en format PDF](./org-rd-fullstack-springboot-eda-fr.pdf)
 
 ---
