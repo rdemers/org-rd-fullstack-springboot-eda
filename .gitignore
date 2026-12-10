@@ -33,7 +33,7 @@ target/
 .vscode-test
 
 # AI.
-.claude/
+# .claude/
 
 # Runtime.
 pids
