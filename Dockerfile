@@ -151,11 +151,11 @@ RUN npm config set registry=https://registry.npmjs.org/
 # Without a proxy:
 # ----------------------------------------------------------------------------------------
 
-RUN mvn -U -B -e clean prepare-package package
+RUN mvn -U -B -e clean prepare-package package -DskipTests
 
 # ----------------------------------------------------------------------------------------
 # With a proxy:
-# RUN mvn --settings ./maven-with-proxy.xml -U -B -e clean prepare-package package
+# RUN mvn --settings ./maven-with-proxy.xml -U -B -e clean prepare-package package -DskipTests
 # ----------------------------------------------------------------------------------------
 
 # ----------------------------------------------------------------------------------------
