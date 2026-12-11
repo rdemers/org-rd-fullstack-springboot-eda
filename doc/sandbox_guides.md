@@ -22,7 +22,7 @@ This project is a learning sandbox for event-driven architecture (EDA). To keep 
 |---|---|---|
 | **Kafka** | `EmbeddedKafkaKraftBroker` (KRaft, in-process) | Event backbone: topics, DLTs, producers/consumers, transactional semantics. |
 | **Flink** | `MiniCluster` (in-process JobManager + TaskManagers) | Stream processing: jobs, slots, metrics. |
-| **Hazelcast** | Embedded member (in-process) | Distributed state: `IMap` for the `PipelineContext`, CP subsystem for locks. |
+| **Hazelcast** | Embedded member (in-process) | Distributed state: `IMap`s for the pipeline parameters, run stats and per-client locks (`IMap.tryLock`). The CP subsystem is available but disabled by default. |
 
 Each engine is wrapped in a small **builder-style "sandbox"** class (`KafkaSandbox`, `FlinkSandbox`, `HazelcastSandbox`). Each sandbox:
 
@@ -32,7 +32,7 @@ Each engine is wrapped in a small **builder-style "sandbox"** class (`KafkaSandb
 - can be toggled on or off through a `…sandbox.enabled` flag;
 - exposes a `getDashboardData()` method surfaced over REST by [`HealthController`](../src/main/java/org/rd/fullstack/springbooteda/controller/HealthController.java).
 
-> **Production note.** As the [project README](../README.md) states: *"In this project, Kafka and Flink services, as well as an HSQLDB database, are embedded. In a production-grade architecture, these components should preferably be provided as external services."* The sandboxes are for local development, demos and integration tests — not for production workloads. The Kafka sandbox is the only one that can be pointed at an external cluster (via `bootstrapServers(...)`).
+> **Production note.** As the [project README](../README.md) states: *"In this project, Kafka and Flink services, as well as an HSQLDB database, are embedded. In a production-grade architecture, these components should preferably be provided as external services."* The sandboxes are for local development, demos and integration tests — not for production workloads. The Kafka sandbox is the only one whose builder can be pointed at an external cluster (via `bootstrapServers(...)`), but the application's `KafkaConfig` does not use that option yet — see [External broker: current limitation](#external-broker-current-limitation).
 
 ```mermaid
 flowchart LR
@@ -54,7 +54,7 @@ flowchart LR
 
 ### What it is
 
-[`KafkaSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) is a self-contained Kafka environment built on Spring Kafka's `EmbeddedKafkaKraftBroker`. It manages a broker, a topic registry (each topic optionally paired with a Dead-Letter Topic), cached producers and `KafkaTemplate`s, programmatic listeners with a `DefaultErrorHandler` + DLT recoverer, consumer-group offset administration and a dashboard. It extends `AbstractTopicHandler` and implements `AutoCloseable`, so it works well in a `try (var sb = KafkaSandbox.builder()...build()) { ... }` block.
+[`KafkaSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) is a self-contained Kafka environment built on Spring Kafka's `EmbeddedKafkaKraftBroker`. It manages a broker, a topic registry (each topic optionally paired with a Dead-Letter Topic), cached producers and `KafkaTemplate`s, programmatic **classic** listeners (with a `DefaultErrorHandler` + DLT recoverer) and **share** listeners (KIP-932, with a `ShareConsumerRecordRecoverer`), consumer-group offset administration, share-group configuration, topic purge, a lag monitor and a dashboard. It extends `AbstractTopicHandler` and implements `AutoCloseable`, so it works well in a `try (var sb = KafkaSandbox.builder()...build()) { ... }` block.
 
 ### Why embedded
 
@@ -71,9 +71,11 @@ org:
           sandbox:
             enabled: true          # → builder.autoStart(true)
             clusters: 1            # forced to 1 (see gotchas)
-            cluster-partitions: 100
-            concurrency: 10
+            cluster-partitions: 16 # default partitions of broker-created topics only
+            concurrency: 8         # listener container concurrency
 ```
+
+The embedded broker is started with sandbox-friendly properties (see `EmbeddedBrokerLifecycle.buildBrokerProperties`): replication factor/min ISR 1 for `__consumer_offsets`, `__transaction_state` and `__share_group_state` (required for share groups on a single broker), `group.initial.rebalance.delay.ms=0`, `log.retention.hours=168` (so the DLTs read by the conciliation are not purged while the app runs), `auto.create.topics.enable` from `autoCreateTopic`, and `unstable.api.versions.enable=true` (only needed for share groups before Kafka 4.2; harmless with the Kafka 4.4 clients brought by Spring Boot 4.2).
 
 The broker is selected by a `BrokerLifecycle` strategy at `build()` time:
 
@@ -87,8 +89,9 @@ The broker is selected by a `BrokerLifecycle` strategy at `build()` time:
 | `autoStart(boolean)` | `false` | Start the broker immediately on `build()`. |
 | `autoCreateTopic(boolean)` | `false` | Auto-create topics on the broker. |
 | `bootstrapServers(String)` | `null` (embedded) | Switch to an external broker. |
-| `clusterPartitions(int)` | constant | Default partitions per cluster topic. |
-| `concurrency(int)` | constant | Default listener concurrency. |
+| `clusterPartitions(int)` | `128` | Default partition count of topics created by the embedded broker itself (topics registered with `addTopic` use their own count). Ignored for external brokers. |
+| `concurrency(int)` | `3` | Default listener concurrency (`application.yml` sets 8). |
+| `clientProperties(Map)` | empty | Extra client properties (e.g. `security.protocol`, `sasl.*`) applied to the AdminClient (external broker) and every producer/consumer; never override sandbox or topic settings. |
 | `clusters(int)` | `1` | **Deprecated no-op** — forced to 1. |
 | `addTopic(name, …)` | — | Register a topic (+ optional DLT) in the registry; many overloads on `AbstractTopicHandler`. |
 
@@ -113,11 +116,30 @@ sandbox.setupMessageListener("orders",
     (MessageListener<String, String>) rec -> System.out.println(rec.value()));
 ```
 
-Consumers are configured with `isolation.level=read_committed`, `enable.auto.commit=false` and `auto.offset.reset=earliest`. Transactional producers are never shared, are cached by `(topic, transactional)` and call `initTransactions()` exactly once. The error handler uses a `FixedBackOff` (where `maxAttempts` counts *retries*, so `retryAttempts=1` means 1 original + 1 retry) and a `DeadLetterPublishingRecoverer`.
+Classic consumers are configured by [`ConfigProvider`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/ConfigProvider.java) with `isolation.level=read_committed`, `enable.auto.commit=false`, `auto.offset.reset=earliest`, `max.poll.records=10` and **`group.protocol=consumer`** ([KIP-848](./kafka_kips.md#kip-848--next-generation-consumer-rebalance-protocol)). Share consumers get `share.acknowledgement.mode=explicit` and `share.acquire.mode=record_limit` ([KIP-1206](./kafka_kips.md#kip-1206--strict-max-records-for-share-consumers)). Producers get `acks=all`, `retries=5`, `linger.ms=1`, `request.timeout.ms=2000`, `max.block.ms=5000`; transactional ones also get a random `transactional.id` (`ks-trx-<UUID>`) and `enable.idempotence=true`.
+
+`getProducer(topic, trx)` returns a **cached, shared** producer per `(topic, transactional)` pair (`initTransactions()` is called once at creation); a transactional producer must not be used by two threads at the same time — use `createProducer(topic, true)` for a dedicated, caller-owned instance. `getKafkaTemplate(topic, trx)` is cached the same way and is thread-safe. `getConsumer(...)` returns a cached `KafkaConsumer`, which is **not** thread-safe; `createConsumer(...)` returns a dedicated one. The error handler uses a `FixedBackOff` (the second argument counts *retries*, so `retryAttempts=1` means 1 original + 1 retry) and a `DeadLetterPublishingRecoverer` that resolves the DLT from each record's own topic.
+
+Share-group and maintenance helpers:
+
+```java
+// Share listener (KIP-932): explicit acknowledgement; on exception the record is copied to
+// the DLT of its topic and REJECTed (RELEASEd if the DLT publication fails).
+sandbox.configureShareGroupOffsetReset("orders-workers");   // group config share.auto.offset.reset=earliest
+sandbox.setupShareMessageListener("orders", "orders-workers",
+    (AcknowledgingShareConsumerAwareMessageListener<String, String>) (rec, ack, consumer) -> {
+        process(rec.value());
+        ack.acknowledge();                                     // ACCEPT
+    });
+
+sandbox.publishToDlt("orders", record, cause);  // copy a record (headers copied) to the topic's DLT
+sandbox.flushDLTForTopic("orders");             // delete every record of the topic's DLT
+sandbox.seekConsumerGroupOffsets("orders", "group-a", Map.of(0, 42L)); // AdminClient, group must be empty
+```
 
 ### Lifecycle
 
-`start()` is idempotent and starts the broker; `stop()` (also via `close()`) atomically flips the started flag, then stops monitors, stops/destroys listeners, flushes/destroys templates and producers, closes the `AdminClient` and tears down the broker. A guard, `requireStarted()`, throws if methods are used before `start()`.
+`start()` is idempotent and starts the broker (and creates the registered topics and DLTs); `stop()` (also via `close()`) closes the lag monitors, stops/destroys classic and share listener containers, closes cached consumers, flushes/destroys templates (and their producer factories) and producers, clears the caches, then stops the broker lifecycle (closes the `AdminClient` and destroys the embedded broker). A guard, `requireStarted()`, throws if methods are used before `start()`.
 
 ```mermaid
 stateDiagram-v2
@@ -130,15 +152,33 @@ stateDiagram-v2
 
 ### Dashboard & observability
 
-`getDashboardData()` returns a [`KafkaDashboard`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaDashboard.java): cluster id/IP, broker count, controller, per-topic summaries and per-group lag (computed from current offsets vs. log-end offsets). It is exposed at `GET /api/kafkaDashboardData`. `getConsumerGroupMonitor()`, `getTopics()` and `seekConsumerGroupOffsets(...)` provide further introspection and offset control.
+`getDashboardData()` returns a [`KafkaDashboard`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaDashboard.java): cluster id/IP, broker count, controller, per-topic summaries and per-group lag (committed offsets vs. log-end offsets, for groups listed by `Admin.listGroups()` of type `CONSUMER` or `CLASSIC` — share groups are not included). It is exposed at `GET /api/kafkaDashboardData`. `getConsumerGroupMonitor()`, `getTopics()` and `seekConsumerGroupOffsets(...)` provide further introspection and offset control.
 
 ### Gotchas
 
 - **Single cluster only.** `clusters(int)` is a deprecated no-op (a bug in `EmbeddedKafkaKraftBroker`); any value other than 1 is ignored with a warning.
 - **Unbounded caches & coarse locking.** Producer/template/listener caches never shrink and several operations synchronize on `this`. Fine for dev/test, not for long-running use.
-- **`seekConsumerGroupOffsets` uses `assign()` + `poll()`.** It writes offsets directly without joining the group; the `poll()` can occasionally consume a record depending on timing.
-- **`getDefaultErrorHandler()` has a side effect** — it lazily creates the default DLT topic.
+- **`seekConsumerGroupOffsets` uses the AdminClient** (`alterConsumerGroupOffsets`). It never joins the group, but Kafka rejects the change while the group has active members; offsets are clamped to `[0, log-end-offset]`.
+- **`getErrorHandler(topic)` / `getShareConsumerRecordHandler(topic)` have a side effect** — they pre-create the non-transactional DLT template so listener threads never have to build it.
+- **`configureShareGroupOffsetReset` sleeps 2 s** after `incrementalAlterConfigs` (`CST_SHARE_GROUP_CONFIG_PROPAGATION_MS`), a workaround for the embedded broker acknowledging the change before the share coordinator applies it.
 - **`getBrokerMetrics()` is embedded-only** and throws `UnsupportedOperationException` against an external broker.
+
+### External broker: current limitation
+
+`KafkaSandbox.Builder.bootstrapServers(url)` (and `clientProperties(...)`) switch the sandbox to `ExternalBrokerLifecycle`, but [`config/KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) **does not call them**: the application always starts the embedded broker, and `spring.kafka.bootstrap-servers` / `KAFKA_BOOTSTRAP_SERVERS` are not read by the sandbox. Setting `…kafka.sandbox.enabled=false` does not switch to an external cluster either: the sandbox is then simply not started, and the `consumerFactory`, `shareConsumerFactory` and `errorHandler` beans, which need a started sandbox, fail at startup. To target an external cluster (MSK, the `eda-middleware` image, …), add the builder call explicitly, for example:
+
+```java
+@Value("${spring.kafka.bootstrap-servers}")
+private String bootstrapServers;
+
+KafkaSandbox.builder()
+    .bootstrapServers(bootstrapServers)   // → ExternalBrokerLifecycle
+    .autoCreateTopic(true)                // or create the topics beforehand
+    .addTopic(Constants.CST_TOPIC_KAFKA_REQ, ..., KafkaConstants.CST_NBR_TOPICS_PARTITIONS, (short) 3)
+    ...
+    .autoStart(true)
+    .build();
+```
 
 ## Flink sandbox
 
@@ -161,10 +201,12 @@ flink:
     rest-port: 0                  # 0 = auto-select
     job-manager-port: 0           # 0 = auto-select
     task-manager-rpc-port: ""     # empty = auto-select; may be a range
-    num-task-managers: 1
-    num-slots-per-task-manager: 4
+    num-task-managers: 8          # application.yml value (builder default: 1)
+    num-slots-per-task-manager: 8 # application.yml value (builder default: 4)
     active-metrics: false
 ```
+
+These keys live under `org.rd.fullstack.springbooteda.flink.sandbox`. The pipeline job itself is configured under `org.rd.fullstack.springbooteda.flink.pipeline` (`parallelism: 8`, `checkpoint-interval-ms: 5000`, `restart-attempts: 3`, `restart-delay-ms: 5000`, `savepoint-dir: ./target/flink-savepoints`, `savepoint-timeout-sec: 60`, `status-timeout-sec: 10`) — see the [Flink guide](./flink_guides.md).
 
 ### Key builder options
 
@@ -209,7 +251,7 @@ FlinkDashboard dash = flink.getDashboardData();
 
 ### What it is
 
-[`HazelcastSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/hazelcast/HazelcastSandbox.java) wraps an embedded Hazelcast instance. It can run as a `SERVER` member or as a `CLIENT` (see [`Mode`](../src/main/java/org/rd/fullstack/springbooteda/util/hazelcast/Mode.java)), configures the network/join, declares `IMap`s, and optionally enables the CP (Raft) subsystem. In this project it stores the distributed `PipelineContext` in an `IMap`.
+[`HazelcastSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/hazelcast/HazelcastSandbox.java) wraps an embedded Hazelcast instance. It can run as a `SERVER` member or as a `CLIENT` (see [`Mode`](../src/main/java/org/rd/fullstack/springbooteda/util/hazelcast/Mode.java)), configures the network/join, declares `IMap`s, and optionally enables the CP (Raft) subsystem. In this project it stores the pipeline parameters (`PipelineContext`, map `MAP-CTX`), the run stats (`StatsContext`, map `MAP-STATS`) and the per-client locks (`MAP-CLIENT-LOCKS`).
 
 ### Why embedded
 
@@ -223,17 +265,19 @@ hazelcast:
     enabled: true                 # → builder.autoStart(true), started in SERVER mode
     instance-name: springboot-eda-instance
     cluster-name: springboot-eda-cluster
-    port: ...
-    port-count: ...
-    port-auto-increment: ...
+    port: 5701
+    port-count: 20
+    port-auto-increment: true
     join:
-      multicast: { enabled: ... }
-      tcp-ip: { enabled: ..., members: ... }
+      multicast: { enabled: false }
+      tcp-ip: { enabled: true, members: localhost:5701 }
     cp-subsystem:
-      cp-member-count: ...
-      session-heartbeat-interval-seconds: ...
-      session-time-to-live-seconds: ...
+      cp-member-count: 0          # 0 = CP subsystem disabled (session settings unused)
+      session-heartbeat-interval-seconds: 5
+      session-time-to-live-seconds: 300
 ```
+
+The per-client locks are plain `IMap` key locks (`IMap.tryLock(personId, 30, SECONDS)` in `PipelineSrv.handle()`), which work without the CP subsystem. `FencedLock` (CP) would only be available with `cp-member-count ≥ 1`.
 
 ### Key builder options
 
@@ -287,19 +331,19 @@ Each sandbox is created as a Spring `@Bean` from a `@Configuration` class under 
 
 Notable wiring details:
 
-- **`KafkaConfig`** registers the project topics (`CST_TOPIC_KAFKA_REQ`, `CST_TOPIC_FLINK_REQ`, each with a `-dlt` companion), and also defines a Spring `KafkaTemplate`, `ProducerFactory`, `ConsumerFactory`, a `ConcurrentKafkaListenerContainerFactory` (so `@KafkaListener` works) and a lazy `DefaultErrorHandler` sourced from `kafkaSandbox.getDefaultErrorHandler()`. The Spring producer/consumer configs are deliberately aligned with `KafkaSandbox` (idempotence, `acks=all`, `read_committed`, bounded `max.poll.records`).
+- **`KafkaConfig`** registers the project topics (`APP-Kafka-Requests` and `APP-Flink-requests`, 8 partitions, 1 replica, each with a `-dlt` companion) and defines the Spring Kafka beans built from the sandbox: `consumerFactory` (`DefaultKafkaConsumerFactory` from `buildConsumerConfig()`), `shareConsumerFactory` (`DefaultShareConsumerFactory` from `buildShareConsumerConfig()`), `kafkaListenerContainerFactory` (`ConcurrentKafkaListenerContainerFactory`, `MANUAL_IMMEDIATE`, concurrency from the sandbox, error handler below — so `@KafkaListener` works), `shareKafkaListenerContainerFactory` (`ShareKafkaListenerContainerFactory`, `ShareAckMode.MANUAL`, share recoverer below), `errorHandler` (`kafkaSandbox.getErrorHandler(CST_TOPIC_KAFKA_REQ)`) and `shareConsumerRecordHandler` (`kafkaSandbox.getShareConsumerRecordHandler(CST_TOPIC_KAFKA_REQ)`). It does **not** declare a `KafkaTemplate`/`ProducerFactory` bean: producers and templates are obtained from `KafkaSandbox` (`getKafkaTemplate(...)`). Because these beans exist, Spring Boot's Kafka auto-configuration backs off and the `spring.kafka.*` section of `application.yml` is not the effective configuration.
 - **`FlinkConfig`** maps the YAML ports/TM/slot/metrics values onto the builder.
 - **`HazelcastConfig`** always builds in `Mode.SERVER` and registers the three project maps (`CST_MAPNAME_CTX` for pipeline parameters, `CST_MAPNAME_STATS` for run stats/state, and `CST_MAPNAME_CLIENT_LOCKS` for the per-client locks used to serialize balance updates).
 - **[`HealthController`](../src/main/java/org/rd/fullstack/springbooteda/controller/HealthController.java)** autowires all three sandboxes and exposes `GET /api/kafkaDashboardData`, `/api/flinkDashboardData`, `/api/hazelcastDashboardData`, plus liveness/readiness toggles.
 
 ## Pitfalls & best practices
 
-- **Sandboxes are not production.** Per the README, treat Kafka/Flink/Hazelcast as external services in production. Only `KafkaSandbox` supports an external broker (`bootstrapServers(...)`).
+- **Sandboxes are not production.** Per the README, treat Kafka/Flink/Hazelcast as external services in production. Only `KafkaSandbox` supports an external broker (`bootstrapServers(...)`), and it must be wired explicitly in `KafkaConfig` (see [External broker: current limitation](#external-broker-current-limitation)).
 - **Always release resources.** All three implement `AutoCloseable`; rely on Spring bean destruction (or `try`-with-resources in tests) so brokers/clusters/members shut down cleanly.
 - **Respect the started guard.** Calling sandbox methods before `start()` throws `IllegalStateException`.
 - **Kafka:** prefer `MANUAL_IMMEDIATE` ack mode for at-least-once; use transactional templates for exactly-once-style publishing; remember `clusters` is capped at 1 and caches are unbounded.
 - **Flink:** ports auto-select by default — discover the REST endpoint via `getURI()` rather than assuming `8081`.
-- **Hazelcast:** use `cpMemberCount >= 3` for any real CP guarantee; the project's default UNSAFE/`1`-member setup is for local use only. Keep the context-classloader pinning in mind when running under DevTools.
+- **Hazelcast:** use `cpMemberCount >= 3` for any real CP guarantee; the project disables CP by default (`0`), and `1` (UNSAFE mode) is for local testing only. Keep the context-classloader pinning in mind when running under DevTools.
 - For broader Kafka operational guidance, see the thematic guides: [Lifecycle & Operations](./lifecycle_and_operations.md) (rebalance, pause/stop, graceful shutdown) and [Reliability & Delivery Semantics](./reliability_and_delivery_semantics.md) (delivery guarantees, acks, retries/DLT).
 
 ## Sources & further reading

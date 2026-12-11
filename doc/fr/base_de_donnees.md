@@ -22,7 +22,7 @@ Ce document décrit le schéma relationnel qui sous-tend le sandbox EDA et expli
 
 Les définitions (DDL) vivent dans [`schema.sql`](../../src/main/resources/schema.sql) (avec une copie identique sous [`src/test/resources`](../../src/test/resources/schema.sql) pour le profil de test). Le moteur est **HSQLDB**, embarqué directement dans l'application à des fins de démonstration ; dans une architecture de production, ce serait un service externe géré indépendamment. Le schéma lui-même est du SQL standard et fonctionnerait sur PostgreSQL, MySQL, etc.
 
-Le modèle de concurrence est forcé à `MVLOCKS` à chaque démarrage (`SET DATABASE TRANSACTION CONTROL MVLOCKS` dans `schema.sql`, en écho aux propriétés d'URL `hsqldb.tx=mvlocks;hsqldb.lock_timeout=0`). Ce réglage est spécifique à HSQLDB. À noter cependant que la course d'inventaire démontrée par le sandbox n'est **pas** un conflit de verrous écriture-écriture : le décrément est un `UPDATE` relatif atomique qui n'entre jamais en collision, si bien qu'il valide silencieusement une mise à jour perdue plutôt que d'échouer sous MVLOCKS — voir [`INVENTORY`](#inventory) et [Contraintes et dépendances clés](#contraintes-et-dépendances-clés).
+Le modèle de concurrence est forcé à `MVCC` à chaque démarrage (`SET DATABASE TRANSACTION CONTROL MVCC` dans `schema.sql`, en écho aux propriétés d'URL `hsqldb.tx=mvcc;hsqldb.lock_timeout=0`; l'instruction est nécessaire parce qu'une base fichier conserve le mode de sa création). Ce réglage est spécifique à HSQLDB. À noter cependant que la course d'inventaire démontrée par le sandbox n'est **pas** un conflit de verrous écriture-écriture : le décrément est un `UPDATE` relatif atomique qui n'entre jamais en collision, si bien qu'il valide silencieusement une mise à jour perdue plutôt que d'échouer sous MVCC — voir [`INVENTORY`](#inventory) et [Contraintes et dépendances clés](#contraintes-et-dépendances-clés).
 
 Chaque table est mappée à une entité JPA sous [`org.rd.fullstack.springbooteda.dto`](../../src/main/java/org/rd/fullstack/springbooteda/dto) et accédée via un repository Spring Data sous [`org.rd.fullstack.springbooteda.dao`](../../src/main/java/org/rd/fullstack/springbooteda/dao).
 
@@ -69,10 +69,10 @@ erDiagram
         varchar CONSUMER_ID  UK "NOT NULL — UNIQUE (CONSUMER_ID, EVENT_ID)"
         varchar EVENT_ID     UK "NOT NULL — UNIQUE (CONSUMER_ID, EVENT_ID)"
         varchar BATCH_ID        "NOT NULL"
-        varchar PAYLOAD_HASH    "NOT NULL"
+        longvarchar PAYLOAD     "NOT NULL — <none>, puis le mouvement exécuté (JSON)"
         int     EVENT_TYPE      "NOT NULL — PROCESSING_REQUESTED/PROCESSING_REPLAY"
         int     RESULT          "NOT NULL — PENDING/BACK_ORDER/EXECUTED/ERROR"
-        timestamp RECEIVED_AT   "NOT NULL — DEFAULT CURRENT_TIMESTAMP"
+        timestamp RECEIVED_AT   "NOT NULL — TIMESTAMP(9), fixé par l'application (UTC)"
         timestamp PROCESSED_AT  "nullable — renseigné une fois l'événement traité"
     }
 ```
@@ -201,11 +201,11 @@ ci-dessus.
 | `CONSUMER_ID`  | `VARCHAR(64)` | `NOT NULL`, unique avec `EVENT_ID`       | Nom du groupe de consommateurs qui a reçu l'événement.                 |
 | `EVENT_ID`     | `VARCHAR(64)` | `NOT NULL`, unique avec `CONSUMER_ID`    | Identifie l'événement ; unique par `CONSUMER_ID`.                      |
 | `BATCH_ID`     | `VARCHAR(64)` | `NOT NULL`                               | Corrèle les événements produits ensemble lors de la même publication.  |
-| `PAYLOAD_HASH` | `VARCHAR(64)` | `NOT NULL`                               | Hachage de la charge utile, pour détecter un contenu modifié en cas de replay. |
+| `PAYLOAD`      | `LONGVARCHAR` | `NOT NULL`                               | `<none>` à la création de la ligne; remplacé par le mouvement exécuté (solde client et quantité d'inventaire, DÉBUT / OPÉRATION / FIN) quand la requête est exécutée. Lu par la [vérification des données](./verification_donnees.md). |
 | `EVENT_TYPE`   | `INTEGER`     | `NOT NULL`                               | Première livraison ou replay (énumération, voir plus bas).             |
 | `RESULT`       | `INTEGER`     | `NOT NULL`                               | L'issue du traitement propre à cet événement (énumération partagée avec `REQUEST.RESULT`). |
-| `RECEIVED_AT`  | `TIMESTAMP`   | `NOT NULL`, `DEFAULT CURRENT_TIMESTAMP`  | Date de réception de l'événement par le consommateur.                  |
-| `PROCESSED_AT` | `TIMESTAMP`   | nullable                                 | Date de fin de traitement ; `NULL` tant que l'événement est en attente.|
+| `RECEIVED_AT`  | `TIMESTAMP(9)`| `NOT NULL` (sans défaut; fixé par l'application en UTC) | Date de première réception de l'événement par le consommateur. |
+| `PROCESSED_AT` | `TIMESTAMP(9)`| nullable, indexé (`IDX_JRN_EVENT_PROCESSED_AT`) | Date d'exécution de la requête; reste `NULL` pour les issues `BACK_ORDER`/`ERROR`. |
 
 **Usage dans le projet.** `JRN_EVENT` est un journal d'idempotence plus fin, au niveau du
 message, qui s'ajoute — sans la remplacer — à l'idempotence métier déjà assurée par
@@ -216,14 +216,14 @@ passent par `(CONSUMER_ID, EVENT_ID)` plutôt que par `JRN_EVENT_ID` ou `REQUEST
 est ce que `ProcessorSrv` appelle réellement, adossé à la contrainte
 `UNIQUE (CONSUMER_ID, EVENT_ID)`. `CONSUMER_ID` est le nom du groupe de consommateurs qui a vu
 l'enregistrement (aujourd'hui l'unique groupe
-[`CST_LISTENER_PROCESSOR`](../../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaConstants.java) ;
-des groupes de consommateurs en couches `bronze`/`silver`/`gold` sont réservés à un futur
+[`CST_TOPIC_GROUP`](../../src/main/java/org/rd/fullstack/springbooteda/util/Constants.java),
+`APP-Topic-Group`; des listeners en couches `bronze`/`silver`/`gold` sont réservés à un futur
 pipeline de type médaillon — voir les constantes mises en commentaire dans le même fichier).
-`EVENT_ID` et `BATCH_ID` correspondent aux en-têtes Kafka `event-id`/`batch-id`, et
-`PAYLOAD_HASH` permet de distinguer un `EVENT_ID` rejoué dont la charge utile a réellement
-changé d'une simple redélivrance — une contrainte plus large
-`UNIQUE (CONSUMER_ID, EVENT_ID, BATCH_ID, PAYLOAD_HASH)` est également déclarée sur cette même
-combinaison. `EVENT_TYPE` distingue une première livraison (`PROCESSING_REQUESTED`) d'un
+`EVENT_ID` et `BATCH_ID` proviennent de l'`EventHeader` de l'enveloppe JSON de l'événement
+(`header.eventId`, un jeton signé, et `header.batchId`, un UUID par publication) — ce ne sont
+**pas** des en-têtes d'enregistrement Kafka. Lors d'un replay, `BATCH_ID` est remplacé par le
+lot du replay. `PAYLOAD` vaut d'abord `<none>` puis reçoit le mouvement exécuté utilisé par la
+conciliation. `EVENT_TYPE` distingue une première livraison (`PROCESSING_REQUESTED`) d'un
 replay délibéré (`PROCESSING_REPLAY`) ; `RECEIVED_AT` est horodaté à l'arrivée et n'est jamais
 modifié lors d'un replay (il reflète toujours la livraison d'origine), et `PROCESSED_AT` reste
 `NULL` jusqu'à ce que l'événement soit entièrement traité. La table est pleinement branchée
@@ -279,16 +279,17 @@ sequenceDiagram
     participant Cons as KafkaListener + ProcessorSrv
     participant DB as Base de données
 
-    UI->>Prod: soumission du formulaire
-    Prod->>DB: INSERT REQUEST (RESULT = PENDING)
-    Prod->>Kafka: PUBLISH RequestEvent
+    Note over UI,DB: Les lignes REQUEST existent déjà (générées au démarrage ou créées via /api/requests)
+    UI->>Prod: POST /api/pipeline/start
+    Prod->>DB: SELECT REQUEST WHERE RESULT IN (PENDING, BACK_ORDER)
+    Prod->>Kafka: PUBLISH EventMessage (une transaction Kafka)
     Kafka->>Cons: DELIVER (partition, offset)
+    Cons->>Cons: verrou Hazelcast indexé sur PERSON_ID
     Cons->>DB: BEGIN TX
-    Cons->>DB: garde d'idempotence (RESULT encore PENDING/BACK_ORDER ?)
+    Cons->>DB: garde d'idempotence (RESULT encore PENDING/BACK_ORDER ? JRN_EVENT ?)
     alt déjà traitée (RESULT = EXECUTED/ERROR)
         Cons->>Kafka: ACK (offset avancé, aucun effet)
     else première fois
-        Cons->>DB: verrou Hazelcast indexé sur PERSON_ID
         Cons->>DB: charger INVENTORY, PRODUCT, PERSON
         Cons->>DB: cost = PRICE × QTY
         alt stock ou solde insuffisant
@@ -318,9 +319,8 @@ message qui échoue durablement finit sur le Dead-Letter Topic (DLT).
 * **`UNIQUE (CODE)` sur `PRODUCT`** — le code métier (SKU) est unique.
 * **`UNIQUE (CONSUMER_ID, EVENT_ID)` sur `JRN_EVENT`** — une seule ligne de journal par
   événement et par groupe de consommateurs ; c'est la paire que `ProcessorSrv.sanityCheck(...)`
-  recherche via `findByConsumerIdAndEventId(...)`. Une seconde contrainte, plus large,
-  `UNIQUE (CONSUMER_ID, EVENT_ID, BATCH_ID, PAYLOAD_HASH)` est également déclarée sur la
-  table.
+  recherche via `findByConsumerIdAndEventId(...)`. `JRN_EVENT` possède aussi un index non
+  unique sur `PROCESSED_AT`.
 * **Clés étrangères `ON DELETE RESTRICT`** sur `REQUEST.PERSON_ID` et `REQUEST.PRODUCT_ID` —
   impossible de supprimer une personne ou un produit ayant encore des requêtes ; l'intégrité
   référentielle est protégée (pas de cascade dans ce sandbox).
@@ -329,19 +329,23 @@ message qui échoue durablement finit sur le Dead-Letter Topic (DLT).
   Kafka sûre face aux retentatives et rééquilibrages.
 * **La course d'inventaire documentée (mise à jour perdue silencieuse)** — c'est le
   comportement pédagogique central du sandbox, et il est à l'opposé d'un verrouillage
-  optimiste. `Inventory` ne porte **aucun** `@Version` ; le processeur tourne en
-  `READ_COMMITTED` et `findByProductId` ne prend aucun verrou pessimiste. Le test de stock
+  optimiste. `Inventory` porte bien une colonne `@Version`, mais avec l'option `lock` du
+  pipeline **désactivée** (le défaut), le processeur utilise un `UPDATE` JPQL en masse qui
+  l'ignore; le processeur tourne en `READ_COMMITTED` et `findByProductId` ne prend aucun verrou pessimiste. Le test de stock
   (`inventory.getQty() < request.getQty()`) est donc une lecture périmée et non verrouillée,
   tandis que le décrément est un `UPDATE` relatif atomique (`SET QTY = QTY - :qty`). Sans clé
   de partition Kafka, plusieurs threads traitent le même produit en parallèle ; le verrou
   Hazelcast, indexé sur `PERSON_ID` (et non sur le produit), ne sérialise pas les accès à la
   ligne `INVENTORY` partagée. Comme l'écriture ne relit pas avant d'écrire au niveau SQL,
-  elle n'entre jamais en collision et MVLOCKS ne lève rien : deux transactions passent le
+  elle n'entre jamais en collision et MVCC ne lève rien : deux transactions passent le
   test périmé, appliquent chacune leur décrément, et `QTY` devient silencieusement
   **négatif** (oversell). Aucun fail-fast, aucune retentative, aucun routage vers le DLT — le
   mauvais état est simplement validé. Une latence artificielle optionnelle élargit cette
-  fenêtre lecture-écriture pour que l'anomalie se reproduise de façon fiable. Router les
-  requêtes par `PRODUCT_ID` dans Kafka referme la course. C'est la course documentée de bout
+  fenêtre lecture-écriture pour que l'anomalie se reproduise de façon fiable; le produit généré
+  `RaceTest` (stock de 5, une requête par personne distincte) est conçu pour la reproduire.
+  Router les requêtes par `PRODUCT_ID` dans Kafka referme la course; activer l'option `lock`
+  (mise à jour d'entité avec `@Version`) la transforme en échec de verrouillage optimiste,
+  réessayé ou envoyé en DLT au lieu d'être validé. C'est la course documentée de bout
   en bout dans
   [Patrons de Persistance et Transaction](./patrons_persistance_et_transaction.md#la-course-dinventaire-documentée)
   et illustrée dans les [exemples de rapports](./rapports.md) (exécution avec clé vs. sans clé).
@@ -351,21 +355,27 @@ message qui échoue durablement finit sur le Dead-Letter Topic (DLT).
 [`ProcessorSrv.process(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/ProcessorSrv.java)
 est le cœur du traitement. Il :
 
-1. reçoit l'événement issu de l'enregistrement Kafka et charge l'entité `Request` (et, par
-   référence, `PERSON`, `PRODUCT`, `INVENTORY`) ;
+Avant son appel, [`PipelineSrv.handle(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java)
+désérialise l'enveloppe de l'événement et acquiert un **verrou distribué Hazelcast indexé sur
+`PERSON_ID`** (`MAP-CLIENT-LOCKS`, `tryLock` avec délai de 30 s), qui sérialise les requêtes
+d'une même personne sur tous les pods; le verrou est libéré au retour de la transaction. Il ne
+protège **pas** la ligne `INVENTORY` (voir la course ci-dessus). Dans sa transaction,
+`process(...)` :
+
+1. valide l'enveloppe (champs d'en-tête, signature SHA-1 du pied de message) et recharge la `Request`;
 2. vérifie l'idempotence : si `RESULT` n'est plus `PENDING`/`BACK_ORDER`, la requête est déjà
-   traitée et rien n'est fait ;
-3. acquiert un **verrou distribué Hazelcast indexé sur `PERSON_ID`**, qui sérialise les
-   requêtes d'une même personne sur tous les pods (ce verrou ne protège **pas** la ligne
-   `INVENTORY` — voir la course ci-dessus) ;
+   traitée et rien n'est fait; sinon il crée ou met à jour la ligne `JRN_EVENT`;
+3. charge `INVENTORY`, `PRODUCT` et `PERSON` (une ligne manquante donne `RESULT = ERROR`);
 4. calcule le coût (`cost = PRICE × QTY`) puis, selon `OPERATION` :
    * `CREDIT` — si le stock **et** le solde sont suffisants : `QTY` est décrémenté, `BALANCE`
      est réduit de `cost`, et `RESULT = EXECUTED` ; sinon `RESULT = BACK_ORDER` ;
    * `DEBIT` — `QTY` est incrémenté, `BALANCE` est crédité, et `RESULT = EXECUTED` ;
-5. commite la transaction ; le consommateur Kafka accuse réception (ACK) de l'offset.
+5. reporte l'issue sur `REQUEST.RESULT` et sur `JRN_EVENT` (`RESULT`, `PROCESSED_AT`, `PAYLOAD` du mouvement);
+6. commite la transaction; le consommateur Kafka accuse réception (ACK) de l'offset (chemin
+   Flink : pas d'ACK Kafka, Flink sauvegarde sa propre progression par checkpoint).
 
 Tout cela se déroule dans une **unique transaction DB** (`@Transactional`), garantissant que
-les mises à jour de plusieurs tables (`REQUEST`, `INVENTORY`, `PERSON`) sont validées ou
+les mises à jour de plusieurs tables (`REQUEST`, `INVENTORY`, `PERSON`, `JRN_EVENT`) sont validées ou
 annulées ensemble.
 
 ## Vues opérationnelles

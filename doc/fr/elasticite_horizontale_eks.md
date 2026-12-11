@@ -49,7 +49,7 @@ flowchart TB
 
     subgraph EKS["Amazon EKS"]
         direction TB
-        subgraph DEP["Deployment — groupe de consommateurs APP-Kafka-Group"]
+        subgraph DEP["Deployment — groupe de consommateurs APP-Topic-Group"]
             POD1["Pod 1<br/>N threads listener"]
             POD2["Pod 2<br/>N threads listener"]
             PODN["Pod …<br/>N threads listener"]
@@ -94,8 +94,8 @@ spec:
     - type: kafka
       metadata:
         bootstrapServers: kafka-bootstrap:9092
-        consumerGroup: APP-Kafka-Group    # KafkaConstants.CST_TOPIC_GROUP
-        topic: APP-Kafka-Requests         # KafkaConstants.CST_TOPIC_KAFKA_REQ
+        consumerGroup: APP-Topic-Group    # Constants.CST_TOPIC_GROUP (groupe du @KafkaListener)
+        topic: APP-Kafka-Requests         # Constants.CST_TOPIC_KAFKA_REQ
         lagThreshold: "500"               # lag cible porté par replica
         activationLagThreshold: "1"       # réveille le scaler dès qu'un lag apparaît
         offsetResetPolicy: latest
@@ -130,7 +130,9 @@ Pour que le scaling de pods par KEDA ait un sens, **réduisez la concurrency par
 
 - **Le lag n'est pas une métrique parfaite.** Le scaler suppose que chaque replica écoule environ `lagThreshold` enregistrements, mais les partitions sont rarement équilibrées. Une **partition « chaude » (déséquilibrée)** peut porter bien plus de lag que les autres ; ajouter des replicas n'y changera rien, car cette partition unique reste traitée par un seul consommateur. Corrigez la distribution des clés, pas le nombre de replicas.
 - **La détection est différée.** KEDA relève le lag toutes les `pollingInterval` (15 s ici) ; un pic soudain met donc ~15–30 s à être détecté. Une rafale très courte peut disparaître avant que KEDA ne réagisse — ne réglez pas `pollingInterval` si bas que vous poursuiviez le bruit.
-- **Chaque événement de scaling coûte un rééquilibrage.** Chaque changement du nombre de replicas redéclenche un rééquilibrage du groupe (typiquement quelques dizaines de secondes) pendant lequel la consommation est suspendue. Un battement fréquent *réduit* le débit ; c'est pourquoi `cooldownPeriod` et `stabilizationWindowSeconds` ci-dessus sont réglés généreusement.
+- **Chaque événement de scaling coûte un rééquilibrage.** Chaque changement du nombre de replicas redéclenche un rééquilibrage du groupe. Avec le protocole classic, la consommation est suspendue (typiquement de quelques secondes à quelques dizaines de secondes); avec le protocole consumer de KIP-848 utilisé par ce projet, seules les partitions déplacées sont interrompues, mais chaque déplacement implique une révocation, un repositionnement d'offset et possiblement des relivraisons. Un battement fréquent *réduit* le débit ; c'est pourquoi `cooldownPeriod` et `stabilizationWindowSeconds` ci-dessus sont réglés généreusement.
+- **Les share groups changent la donne.** Avec un share group ([KIP-932](./kip_kafka.md#kip-932--files-dattente-pour-kafka-share-groups)), les consommateurs ne sont plus plafonnés par le nombre de partitions; `maxReplicaCount` peut donc dépasser ce nombre. Le scaling basé sur le lag requiert alors le lag des share groups (Kafka 4.2 a ajouté des métriques de lag pour les share groups); vérifiez que le scaler de votre version de KEDA supporte les share groups avant de vous y fier. Le listener du pipeline utilise un groupe de consommateurs classique.
+- **Attention au nom de groupe du manifeste.** L'exemple [`deploy/eks/autoscaling-keda.yaml`](../../deploy/eks/autoscaling-keda.yaml) cible `consumerGroup: org-rd-eda-group` (le `spring.kafka.consumer.group-id` inutilisé), alors que le listener du pipeline consomme avec `APP-Topic-Group`. Alignez-le avant usage.
 
 ## Karpenter — scaler les nœuds à la demande
 
@@ -183,7 +185,7 @@ spec:
 
 ## Exemple de bout en bout (une rafale, du début à la fin)
 
-On suppose la configuration élastique ci-dessus : `concurrency = 1`, `maxReplicaCount: 8`, `lagThreshold: 500`, 8 partitions, groupe `APP-Kafka-Group`.
+On suppose la configuration élastique ci-dessus : `concurrency = 1`, `maxReplicaCount: 8`, `lagThreshold: 500`, 8 partitions, groupe `APP-Topic-Group`.
 
 ```mermaid
 timeline
@@ -212,11 +214,11 @@ Ceux-ci comptent pour *cette* application en particulier et sont faciles à rate
 
 - **Protégez le scale-down avec un PodDisruptionBudget.** La consolidation de Karpenter peut elle aussi évincer des pods consommateurs quand elle repacke les nœuds — pas seulement KEDA. Un `PodDisruptionBudget` (p. ex. `maxUnavailable: 1`) empêche la consolidation de vider plusieurs consommateurs à la fois et d'empiler les rééquilibrages.
 
-- **Hazelcast doit former un vrai cluster entre les pods.** Le verrou par client (`CST_MAPNAME_CLIENT_LOCKS`) qui empêche le découvert de solde est **à l'échelle du cluster** — mais seulement si les pods rejoignent réellement un même cluster Hazelcast. La configuration sandbox utilise la **découverte multicast**, qui **ne fonctionne pas** sur EKS : passez au plugin de **découverte Hazelcast Kubernetes**. Si la découverte échoue, chaque pod devient un cluster isolé à un seul membre, le verrou par client ne sérialise plus entre les pods, et des requêtes concurrentes pour le même client peuvent provoquer un découvert. Les événements de scaling font aussi bouger la composition Hazelcast (migration de partitions) : dimensionnez pour cela.
+- **Hazelcast doit former un vrai cluster entre les pods.** Le verrou par client (`CST_MAPNAME_CLIENT_LOCKS`) qui empêche le découvert de solde est **à l'échelle du cluster** — mais seulement si les pods rejoignent réellement un même cluster Hazelcast. La configuration sandbox utilise la **découverte TCP/IP avec un seul membre, `localhost:5701`** (le multicast est désactivé), qui ne peut pas trouver les autres pods sur EKS (et le multicast n'y est de toute façon pas disponible) : passez au plugin de **découverte Hazelcast Kubernetes**. Si la découverte échoue, chaque pod devient un cluster isolé à un seul membre, le verrou par client ne sérialise plus entre les pods, et des requêtes concurrentes pour le même client peuvent provoquer un découvert. Les événements de scaling font aussi bouger la composition Hazelcast (migration de partitions) : dimensionnez pour cela.
 
 - **Attention au scale-to-zero.** Les **paramètres du pipeline et les statistiques d'exécution vivent dans des IMaps Hazelcast** (`CST_MAPNAME_CTX`, `CST_MAPNAME_STATS`). Ramener le `Deployment` consommateur à zéro détruit les membres Hazelcast et **perd cet état de cluster en mémoire**. Préférez ici `minReplicaCount: 1`, ou externalisez l'état du pipeline avant d'activer le scale-to-zero.
 
-- **Le chemin Flink NE scale PAS horizontalement tel qu'il est construit.** `FlinkService` exécute un **MiniCluster embarqué par pod**, et son `KafkaSource` utilise un **groupe de consommateurs aléatoire par instance** (`kafkaSandbox.getCfg().uuidID()`). Avec plusieurs pods, le job Flink de chaque pod est son *propre* groupe et consomme donc **tous** les enregistrements de `APP-Flink-requests` — c'est-à-dire que les enregistrements sont traités une fois **par pod** (doublons). L'autoscaling KEDA doit donc cibler **uniquement le `Deployment` listener Kafka direct** (groupe fixe `APP-Kafka-Group`, qui distribue correctement les partitions entre les pods). Pour scaler le volet Flink, exécutez un **vrai cluster Flink géré en externe** avec un seul job et un identifiant de groupe stable — et non N MiniClusters embarqués. Voir le [Guide Flink](./guides_flink.md#minicluster-in-jvm-vs-cluster-flink-réel).
+- **Le chemin Flink NE scale PAS horizontalement tel qu'il est construit.** [`FlinkSrv`](../../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) exécute un **MiniCluster embarqué par pod**. Son `KafkaSource` fixe `group.id = APP-Topic-Group`, mais la source Kafka de Flink n'utilise **pas** l'appartenance au groupe Kafka pour répartir les partitions : chaque job énumère et affecte lui-même toutes les partitions de `APP-Flink-requests` à ses lecteurs, et l'identifiant de groupe ne sert qu'à valider les offsets lors des checkpoints. Avec plusieurs pods, le job de chaque pod consomme donc **tous** les enregistrements — c'est-à-dire que les enregistrements sont traités une fois **par pod** (la garde d'idempotence limite les dégâts, mais le travail et la contention sont dupliqués). L'autoscaling KEDA doit donc cibler **uniquement le chemin listener Kafka direct** (groupe `APP-Topic-Group`, dont le broker répartit les partitions entre les pods). Pour scaler le volet Flink, exécutez un **vrai cluster Flink géré en externe** avec un seul job et un identifiant de groupe stable — et non N MiniClusters embarqués. Voir le [Guide Flink](./guides_flink.md#minicluster-in-jvm-vs-cluster-flink-réel).
 
 - **Les transactions ne sont pas affectées.** Le producteur transactionnel + les consommateurs `read_committed` se comportent de façon identique quel que soit le nombre de replicas ; le scaling change *qui* consomme une partition, pas la sémantique de livraison.
 

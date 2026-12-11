@@ -37,6 +37,8 @@ As a result, the number of partitions in a topic effectively defines the **maxim
 
 ### Typical Kubernetes spec
 
+> The spec below is a **generic** example (`inventory-service`, env vars such as `KAFKA_GROUP_ID`/`KAFKA_CONCURRENCY` are illustrative and are not read by this application). This project's own manifests are in [`deploy/eks/`](../deploy/eks/springboot-eda.yaml): probes on the management port `8081`, `terminationGracePeriodSeconds: 75`, a 10 s `preStop` sleep, a PodDisruptionBudget, and `replicas: 1` because the embedded Kafka sandbox runs inside the pod (scaling out first requires an external cluster — see [Sandbox Guides](./sandbox_guides.md#external-broker-current-limitation)).
+
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -147,11 +149,13 @@ New assignments:
   Pod-E : [p6, p7]
 ```
 
-**Impact:**
+**Impact (classic protocol, eager assignor):**
 
-- During the rebalance (~30s), pods do not process messages (pause).
+- During the rebalance, pods do not process messages (stop-the-world pause; seconds to tens of seconds depending on group size and timeouts).
 - Newly assigned partitions → offset seek to the last committed offset.
 - After the rebalance, the old pods stop processing their former partitions.
+
+**Impact with the KIP-848 consumer protocol (`group.protocol=consumer`, used by this project):** the group coordinator reconciles members one by one. Only the partitions that move (here `p1`, `p3`, `p6`, `p7`) are revoked from their current owner and then assigned to the new pod; the other partitions keep being consumed without interruption. See [Lifecycle & Operations](./lifecycle_and_operations.md#the-kip-848-consumer-protocol-used-by-this-project) and [Kafka KIPs](./kafka_kips.md#kip-848--next-generation-consumer-rebalance-protocol).
 
 ### Example: scaling from 5 to 3 pods
 
@@ -166,7 +170,7 @@ New assignments:
   Pod-C : [p4, p5, p6, p7]
 ```
 
-The impact is similar: a rebalance pause, then consumption resumes with the new distribution.
+The impact is similar: a rebalance pause (classic) or an incremental reassignment of the orphaned partitions (KIP-848), then consumption resumes with the new distribution.
 
 ## Parallelism ceilings
 
@@ -174,7 +178,7 @@ Reminder: **the useful number of consumer threads is capped by the number of par
 
 ```
 Topic: 8 partitions
-Pods: 1 → parallelism = min(1, 8) = 1
+Pods: 1 → parallelism = min(1 * concurrency, 8) = min(1*3, 8) = 3
 Pods: 3 → parallelism = min(3 * concurrency, 8) = min(3*3, 8) = 8 (useful max)
 Pods: 5 → parallelism = min(5 * concurrency, 8) = 8 (useful max, surplus idle)
 ```
@@ -400,7 +404,7 @@ public class ShutdownHandler {
 
 * **Pods are ephemeral** on EKS; shutdowns are expected and frequent.
 * Partition count — not pod or thread count — sets the ceiling on consumer parallelism.
-* Rebalances pause consumption briefly; scale deliberately and watch lag.
+* Rebalances pause consumption briefly with the classic protocol, and only touch the moved partitions with KIP-848; scale deliberately and watch lag either way.
 * Spring Kafka integrates naturally with the Kubernetes lifecycle: consumers must stop polling, finish processing and commit offsets; producers must flush pending records.
 * Proper graceful shutdown minimizes rebalances, duplicates and message loss.
 

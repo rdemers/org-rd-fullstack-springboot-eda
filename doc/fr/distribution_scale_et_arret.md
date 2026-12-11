@@ -37,6 +37,8 @@ Par conséquent, le nombre de partitions d'un topic définit de fait le **parall
 
 ### Spec Kubernetes typique
 
+> La spec ci-dessous est un exemple **générique** (`inventory-service`; les variables d'environnement comme `KAFKA_GROUP_ID`/`KAFKA_CONCURRENCY` sont illustratives et ne sont pas lues par cette application). Les manifestes propres à ce projet se trouvent dans [`deploy/eks/`](../../deploy/eks/springboot-eda.yaml) : sondes sur le port de gestion `8081`, `terminationGracePeriodSeconds: 75`, un `sleep` `preStop` de 10 s, un PodDisruptionBudget, et `replicas: 1` parce que le sandbox Kafka embarqué tourne dans le pod (passer à plusieurs répliques exige d'abord une grappe externe — voir [Guides du sandbox](./guides_sandbox.md#broker-externe--limite-actuelle)).
+
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -147,11 +149,13 @@ Nouvelles assignations:
   Pod-E : [p6, p7]
 ```
 
-**Impact :**
+**Impact (protocole classic, assignor eager) :**
 
-- Pendant le rééquilibrage (~30s), les pods ne traitent pas les messages (pause).
+- Pendant le rééquilibrage, les pods ne traitent pas les messages (pause globale; de quelques secondes à quelques dizaines de secondes selon la taille du groupe et les délais).
 - Nouvelles partitions assignées → seek de l'offset au dernier commité.
 - Après le rééquilibrage, les anciens pods cessent de traiter leurs anciennes partitions.
+
+**Impact avec le protocole consumer de KIP-848 (`group.protocol=consumer`, utilisé par ce projet) :** le coordinateur de groupe réconcilie les membres un par un. Seules les partitions qui changent de propriétaire (ici `p1`, `p3`, `p6`, `p7`) sont révoquées de leur propriétaire actuel puis affectées au nouveau pod; les autres partitions continuent d'être consommées sans interruption. Voir [Cycle de vie et opérations](./cycle_vie_et_operations.md#le-protocole-consumer-de-kip-848-utilisé-par-ce-projet) et [KIP Kafka](./kip_kafka.md#kip-848--protocole-de-rééquilibrage-nouvelle-génération).
 
 ### Exemple : scale de 5 à 3 pods
 
@@ -166,7 +170,7 @@ Nouvelles assignations:
   Pod-C : [p4, p5, p6, p7]
 ```
 
-L'impact est similaire : une pause de rééquilibrage, puis la consommation reprend avec la nouvelle distribution.
+L'impact est similaire : une pause de rééquilibrage (classic) ou une réaffectation incrémentale des partitions orphelines (KIP-848), puis la consommation reprend avec la nouvelle distribution.
 
 ## Plafonds de parallélisme
 
@@ -174,7 +178,7 @@ Rappel : **le nombre utile de threads consommateurs est plafonné par le nombre 
 
 ```
 Topic: 8 partitions
-Pods: 1 → parallélisme = min(1, 8) = 1
+Pods: 1 → parallélisme = min(1 * concurrency, 8) = min(1*3, 8) = 3
 Pods: 3 → parallélisme = min(3 * concurrence, 8) = min(3*3, 8) = 8 (max utile)
 Pods: 5 → parallélisme = min(5 * concurrence, 8) = 8 (max utile, excédent inactif)
 ```
@@ -400,7 +404,7 @@ public class ShutdownHandler {
 
 * **Les pods sont éphémères** sur EKS ; les arrêts sont attendus et fréquents.
 * C'est le nombre de partitions — et non le nombre de pods ou de threads — qui fixe le plafond du parallélisme des consommateurs.
-* Les rééquilibrages interrompent brièvement la consommation ; faites évoluer l'échelle de façon délibérée et surveillez le lag.
+* Les rééquilibrages interrompent brièvement la consommation avec le protocole classic, et ne touchent que les partitions déplacées avec KIP-848; dans les deux cas, faites évoluer l'échelle de façon délibérée et surveillez le lag.
 * Spring Kafka s'intègre naturellement au cycle de vie Kubernetes : les consommateurs doivent cesser de poller, terminer le traitement et commiter les offsets ; les producteurs doivent vider les enregistrements en attente.
 * Un arrêt gracieux correct minimise les rééquilibrages, les doublons et la perte de messages.
 

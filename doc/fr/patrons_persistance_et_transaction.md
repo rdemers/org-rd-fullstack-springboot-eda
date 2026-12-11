@@ -369,11 +369,12 @@ La *visibilité* de la course dépend de la famille de concurrence du moteur, pa
 | Moteur / mode | Comportement sur deux mises à jour concurrentes de la même ligne | Symptôme |
 |---|---|---|
 | HSQLDB `LOCKS` (défaut, 2PL au niveau table) | L'écrivain verrouille toute la table ; l'autre lecteur bloque jusqu'au commit, puis lit à jour | Course **masquée** — la seconde vérification voit la nouvelle valeur, `BACK_ORDER` |
-| **HSQLDB `MVLOCKS` (ce projet)** | Les lectures MVCC ne bloquent jamais, donc la vérification de stock s'exécute sur un instantané périmé ; le verrou d'écriture de ligne n'est tenu que le bref instant du `UPDATE` relatif et n'englobe jamais la fenêtre du check-then-act (et avec `lock_timeout=0`, les écritures n'attendent pas) | **Survente silencieuse** — `qty` passe en négatif |
-| HSQLDB / H2 `MVCC` | Le second écrivain détecte un conflit d'écriture | Échec de sérialisation (`40001` / `90131`) → retenter, et **non** un négatif silencieux |
+| HSQLDB `MVLOCKS` | Lectures MVCC, mais les écrivains prennent des verrous de table | Dépend du minutage des verrous; non utilisé par ce projet |
+| **HSQLDB `MVCC` (ce projet)** | Les lectures ne bloquent jamais, donc la vérification de stock s'exécute sur un instantané périmé; l'`UPDATE` relatif aveugle (`SET QTY = QTY - :qty`) s'applique sans lever de conflit (vérifié empiriquement, voir le commentaire dans `schema.sql`) | **Survente silencieuse** — `qty` passe en négatif |
+| HSQLDB `MVCC` + mise à jour d'entité avec `@Version` (option `lock`) | Le second commit trouve une `VERSION` modifiée | `ObjectOptimisticLockingFailureException` → annulation → retentative par le gestionnaire d'erreurs (la nouvelle vérification voit le stock à jour) ou DLT |
 | PostgreSQL / MySQL InnoDB `READ_COMMITTED` | Le second `UPDATE` bloque, puis réapplique le décrément relatif sur la valeur à jour | **Survente silencieuse** — `qty` passe en négatif |
 
-C'est le point clé : le projet **force délibérément `MVLOCKS`** (voir [`application.yml`](../../src/main/resources/application.yml) et `schema.sql`) précisément pour que la course ne soit *pas* masquée. Le mode `LOCKS` *par défaut* d'HSQLDB aurait caché le bug — le verrouillage au niveau table sérialise les écrivains et rend *accidentellement* le check-then-act atomique — mais sous `MVLOCKS` les lectures non bloquantes font apparaître la même **survente silencieuse** que sur PostgreSQL `READ_COMMITTED` : dans l'exécution sans clé, `Banana` se stabilise à `-10` (voir les [rapports d'exemple](./rapports.md)). La course est une perte de mise à jour qui committe proprement — il n'y a pas d'erreur de sérialisation, pas de retentative et pas de routage vers la DLT.
+C'est le point clé : le projet **force délibérément `MVCC`** (`hsqldb.tx=mvcc;hsqldb.lock_timeout=0` dans [`application.yml`](../../src/main/resources/application.yml), et `SET DATABASE TRANSACTION CONTROL MVCC` en tête de [`schema.sql`](../../src/main/resources/schema.sql), car une base fichier conserve le mode de sa création) précisément pour que la course ne soit *pas* masquée. Le mode `LOCKS` *par défaut* d'HSQLDB aurait caché le bug — le verrouillage au niveau table sérialise les écrivains et rend *accidentellement* le check-then-act atomique — mais sous `MVCC` les lectures non bloquantes et les mises à jour relatives sans conflit font apparaître la même **survente silencieuse** que sur PostgreSQL `READ_COMMITTED` : dans l'exécution sans clé, `Banana` se stabilise à `-10` (voir les [rapports d'exemple](./rapports.md)). La course est une perte de mise à jour qui committe proprement — il n'y a pas d'erreur de sérialisation, pas de retentative et pas de routage vers la DLT.
 
 ## Gestion des transactions Spring
 
@@ -418,21 +419,22 @@ Ce sandbox est **didactique** et n'implémente pas l'outbox par défaut, mais le
 ### Structuré pour supporter l'outbox
 
 - **Modèle d'entité** : la table `REQUEST` peut être étendue avec des colonnes `published_to_kafka` (marquer l'événement comme envoyé) et `published_at`.
-- **Écritures transactionnelles** : `PipelineSrv.publish()` et `ProcessorSrv.process()` sont toutes deux `@Transactional`, garantissant que les mises à jour métier et les marqueurs d'événement committent ensemble.
-- **Verrouillage distribué** : le code utilise déjà Hazelcast pour les verrous d'inventaire ; il pourrait être étendu à un verrou de relayeur.
-- **Traçabilité d'événement** : les en-têtes Kafka (`replay-id`, topic, offset) sont enregistrés dans `REQUEST` pour la corrélation.
+- **Écritures transactionnelles** : `ProcessorSrv.process()` est `@Transactional`; les mises à jour métier (`INVENTORY`, `PERSON`, `REQUEST`) et la ligne de journal (`JRN_EVENT`) sont donc validées ensemble. `PipelineSrv.publish()` n'est **pas** une transaction JPA : il purge le journal (exécution hors rejeu), puis publie dans une seule transaction **Kafka** (`executeInTransaction`); c'est donc l'endroit naturel où introduire l'écriture dans une outbox.
+- **Verrouillage distribué** : le code utilise déjà un verrou Hazelcast par **client** (`MAP-CLIENT-LOCKS`, indexé sur `personId`, acquis dans `PipelineSrv.handle()` autour de la transaction du processeur); le même mécanisme pourrait servir de verrou de relayeur.
+- **Traçabilité d'événement** : l'enveloppe d'événement (`EventHeader` : `eventId`, `batchId`, `replayId`; `EventFooter` : signature SHA-1 du payload) voyage dans le corps JSON du message, et `eventId`/`batchId` sont enregistrés dans `JRN_EVENT` avec le mouvement exécuté (`PAYLOAD`) pour la corrélation et la conciliation. `REQUEST` ne porte aucune métadonnée Kafka.
 
 ### Traitement idempotent
 
-`ProcessorSrv.process(...)` est annotée `@Transactional(propagation = REQUIRED, isolation = READ_COMMITTED)` et commence par une garde d'idempotence :
+`ProcessorSrv.process(...)` est annotée `@Transactional(propagation = REQUIRED, isolation = READ_COMMITTED)` et commence par une garde d'idempotence dans `sanityCheck(...)`, qui relit la demande en base (et non depuis le message) :
 
 ```java
-if ((request.getResult() != Result.PENDING) &&
-    (request.getResult() != Result.BACK_ORDER))
-    return; // déjà traité → ignorer
+Request requestDB = requestRepository.findById(request.getRequestId()).get();
+if (requestDB.getResult() != Result.PENDING &&
+    requestDB.getResult() != Result.BACK_ORDER)
+    return new SanityResult(false, null); // déjà traité → ignorer
 ```
 
-Parce que le `result` de la demande est basculé en `EXECUTED`/`BACK_ORDER`/`ERROR` et persisté dans la même transaction, une relivraison at-least-once (retentative ou rééquilibrage) relit une demande non-`PENDING` et est ignorée en toute sécurité. La ligne de demande elle-même agit comme le marqueur de message traité — une variante légère du consommateur idempotent sans table de déduplication séparée. Pour garder le proxy efficace, la logique vit dans son propre bean afin que `@Transactional` soit honorée.
+Une seconde garde, au niveau du message, utilise le journal `JRN_EVENT` indexé sur `(CONSUMER_ID, EVENT_ID)` — voir [Reconnaissance et idempotence du consommateur](./reconnaissance_et_idempotence_consommateur.md#comment-ce-projet-lapplique). Parce que le `result` de la demande est basculé en `EXECUTED`/`BACK_ORDER`/`ERROR` et persisté dans la même transaction, une relivraison at-least-once (retentative ou rééquilibrage) relit une demande non-`PENDING` et est ignorée en toute sécurité. La ligne de demande elle-même agit comme le marqueur de message traité — une variante légère du consommateur idempotent sans table de déduplication séparée. Pour garder le proxy efficace, la logique vit dans son propre bean afin que `@Transactional` soit honorée.
 
 ### La course d'inventaire documentée
 
@@ -447,7 +449,7 @@ if (inventory.getQty() < request.getQty()) {  // 2) vérification applicative
 inventoryRepository.creditQTY(request.getQty(), inventory.getInventoryId());           // 3) décrément relatif
 ```
 
-`findByProductId` ne prend **aucun verrou**, [`Inventory`](../../src/main/java/org/rd/fullstack/springbooteda/dto/Inventory.java) n'a **pas de `@Version`**, et l'isolation est `READ_COMMITTED`. Les décréments relatifs vivent dans [`InventoryRepository`](../../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java) :
+`findByProductId` ne prend **aucun verrou** et l'isolation est `READ_COMMITTED`. [`Inventory`](../../src/main/java/org/rd/fullstack/springbooteda/dto/Inventory.java) (comme toutes les entités) porte bien une colonne `@Version`, mais le chemin par défaut (option `lock` **désactivée**) la contourne : le décrément est un `UPDATE` JPQL en masse qui ne vérifie ni n'incrémente `VERSION`. Les décréments relatifs vivent dans [`InventoryRepository`](../../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java) :
 
 ```java
 @Modifying @Query("UPDATE Inventory inv SET inv.qty = (inv.qty - :qty) WHERE inv.inventoryId = :id")
@@ -457,7 +459,7 @@ int creditQTY(@Param("qty") Long qty, @Param("id") Long id);   // CREDIT : soust
 int debitQTY(@Param("qty") Long qty, @Param("id") Long id);    // DEBIT : ajouter
 ```
 
-Rien dans le code n'empêche deux `CREDIT` concurrents pour le même produit de passer tous deux la vérification et de survendre. Sous le `MVLOCKS` forcé du projet, la course n'est **pas** masquée : l'exécution sans clé survend silencieusement — `Banana` se stabilise à `-10` dans les [rapports d'exemple](./rapports.md). Seul le mode `LOCKS` *par défaut* d'HSQLDB l'aurait caché (la sérialisation d'écriture au niveau table rend le check-then-act accidentellement atomique), ce qui est exactement pourquoi le sandbox force `MVLOCKS` à la place ; sur PostgreSQL `READ_COMMITTED`, il survend silencieusement pour la même raison.
+Avec l'option `lock` désactivée, rien dans le code n'empêche deux `CREDIT` concurrents pour le même produit de passer tous deux la vérification et de survendre. Sous le `MVCC` forcé du projet, la course n'est **pas** masquée : l'exécution sans clé survend silencieusement — `Banana` se stabilise à `-10` dans les [rapports d'exemple](./rapports.md). Seul le mode `LOCKS` *par défaut* d'HSQLDB l'aurait caché (la sérialisation d'écriture au niveau table rend le check-then-act accidentellement atomique), ce qui est exactement pourquoi le sandbox force `MVCC` à la place ; sur PostgreSQL `READ_COMMITTED`, il survend silencieusement pour la même raison.
 
 ### Atténuations (par ordre de préférence)
 
@@ -471,7 +473,7 @@ Rien dans le code n'empêche deux `CREDIT` concurrents pour le même produit de 
    // tryCredit(...) == 0  → stock insuffisant → BACK_ORDER
    ```
 3. **Verrou pessimiste** — `@Lock(LockModeType.PESSIMISTIC_WRITE)` sur `findByProductId` (`SELECT ... FOR UPDATE`).
-4. **Verrou optimiste** — ajouter `@Version` à `Inventory` et retenter sur `OptimisticLockException`.
+4. **Verrou optimiste** — déjà disponible via l'**option `lock`** du pipeline : lorsqu'elle est activée, `ProcessorSrv` met à jour les entités gérées `Inventory`/`Person` (`setQty(...)`, `save(...)`) au lieu de l'`UPDATE` JPQL en masse, de sorte qu'Hibernate émet `UPDATE ... WHERE VERSION = ?` et qu'une modification concurrente fait échouer la transaction avec `ObjectOptimisticLockingFailureException`. La retentative du `DefaultErrorHandler` (1 nouvelle tentative, 250 ms) refait la vérification sur des données fraîches; si le conflit persiste, le message part en DLT. `InventoryRepository` conserve aussi les variantes inutilisées `creditQTYOptimistic`/`debitQTYOptimistic` (prédicat de version explicite) et `creditQTYValidate`/`debitQTYValidate` (compare-and-set sur `QTY`).
 5. **Filet de sécurité BD** — une contrainte `CHECK (qty >= 0)` pour que la mise à jour fautive échoue et que le message parte en DLT.
 
 ### Écritures multi-étapes des contrôleurs
@@ -493,7 +495,7 @@ Pour ajouter un véritable outbox :
 - ✅ **Rendez les consommateurs idempotents** — même avec l'outbox, les relayeurs peuvent défaillir et relivrer les événements.
 - ✅ **Pour le CDC (Debezium)** — préférez Postgres Logical Decoding quand c'est possible (meilleures latences et moindre impact sur la production).
 - ✅ **Pour l'outbox** — purgez régulièrement les enregistrements publiés pour garder la table à une taille raisonnable.
-- **Ne comptez pas sur la base de données pour masquer les courses.** Le mode `LOCKS` *par défaut* d'HSQLDB rendrait ce code « accidentellement correct », mais le sandbox force `MVLOCKS` précisément pour exposer le bug — et sur PostgreSQL `READ_COMMITTED` il survend aussi. Rendez le code sûr indépendamment du moteur (la mise à jour conditionnelle atomique est la plus propre).
+- **Ne comptez pas sur la base de données pour masquer les courses.** Le mode `LOCKS` *par défaut* d'HSQLDB rendrait ce code « accidentellement correct », mais le sandbox force `MVCC` précisément pour exposer le bug — et sur PostgreSQL `READ_COMMITTED` il survend aussi. Rendez le code sûr indépendamment du moteur (la mise à jour conditionnelle atomique est la plus propre).
 - **`READ_COMMITTED` n'empêche pas les pertes de mise à jour.** Utilisez un verrou, une version ou une mise à jour gardée atomique — et non un niveau d'isolation plus élevé par réflexe.
 - **Évitez le 2PC entre Kafka et la BD.** Préférez le transactional outbox ; si vous devez chaîner, comprenez que cela ne donne pas l'atomicité.
 - **Ordonnez correctement les commits.** Commit BD avant commit d'offset (outbox) ; commit de la transaction métier avant commit d'offset (consommateur idempotent). Mauvais ordre = perte de données.

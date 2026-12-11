@@ -35,7 +35,7 @@ A topic's partitions are the fundamental unit of parallelism and scalability:
 - Consumers in the same group divide the partitions among themselves, processing them in parallel.
 - Ordering is guaranteed **only within a single partition**, never across partitions.
 
-The partition a record lands in is decided by its **partition key**. Records sharing a key always route to the same partition, which is exactly what preserves per-key ordering. Records with no key are distributed by the producer across the available partitions (round-robin / sticky batching).
+The partition a record lands in is decided by its **partition key**. Records sharing a key always route to the same partition, which is exactly what preserves per-key ordering. Records with no key are distributed by the producer's default partitioner, which since Kafka 2.4 is *sticky* (KIP-480, refined by KIP-794): it fills a batch for one partition before moving to the next, so a burst of keyless records can land on very few partitions. Pass an explicit partition when an even spread matters (as this sandbox does).
 
 ```mermaid
 flowchart LR
@@ -54,17 +54,17 @@ The producer chooses a partition using this precedence:
 | Producer call | Partition selection | Ordering result |
 | --- | --- | --- |
 | Explicit partition number | That partition, verbatim | Per-partition only |
-| Record with a **key** | `hash(key) % partitionCount` | All records for a key stay ordered |
-| Record with **no key** | Round-robin / sticky across partitions | No per-entity ordering |
+| Record with a **key** | `murmur2(key) % partitionCount` | All records for a key stay ordered |
+| Record with **no key** | Sticky partitioner (batch-by-batch spread, KIP-480/KIP-794) | No per-entity ordering |
 
 Key-hash partitioning is the standard way to bind an entity's whole event stream to a single partition. The trade-off: the key must distribute evenly. A low-cardinality or skewed key (for example, a constant or a `country` field with one dominant value) concentrates traffic on a few partitions — **hot partitions** — which caps throughput regardless of how many partitions or consumers you provision.
 
 ```java
-// Keyed publish: hash(key) % partitionCount decides the partition.
+// Keyed publish: murmur2(key) % partitionCount decides the partition.
 ops.send(topic, key, payload);   // same key  -> same partition -> ordered
 
-// Unkeyed publish: producer spreads records across partitions.
-ops.send(topic, payload);        // no key     -> round-robin   -> no ordering
+// Unkeyed publish: the sticky partitioner spreads records batch by batch.
+ops.send(topic, payload);        // no key     -> sticky        -> no ordering
 ```
 
 ## Ordering guarantees and business semantics
@@ -103,7 +103,7 @@ flowchart TB
         p0[(p0)]; p1[(p1)]; p2[(p2)]; p3[(p3)]
         p4[(p4)]; p5[(p5)]; p6[(p6)]; p7[(p7)]
     end
-    subgraph Group["Consumer group, concurrency = 3"]
+    subgraph Group["Consumer group, concurrency = 3 (example)"]
         t0[Thread 0]; t1[Thread 1]; t2[Thread 2]
     end
     p0 --> t0; p3 --> t0; p6 --> t0
@@ -156,41 +156,49 @@ Treat topics as **intentional contracts**, not just technical pipes, and design 
 
 This sandbox is built to let you *see* these effects rather than just read about them. The pipeline publishes inventory `Request` records to a single processing topic and consumes them back, with a UI toggle controlling whether records are keyed.
 
-- **Keyed vs unkeyed is a runtime toggle.** [`PipelineContext`](../src/main/java/org/rd/fullstack/springbooteda/dto/PipelineContext.java) carries a `key` boolean flag (default `false`). [`PipelineSrv.publish()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) reads it and chooses the publish path accordingly:
+- **Keyed vs unkeyed is a runtime toggle.** [`PipelineContext`](../src/main/java/org/rd/fullstack/springbooteda/dto/PipelineContext.java) carries a `key` boolean flag (default `true`). [`PipelineSrv.publish()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) reads the context once and chooses the partitioning strategy accordingly:
 
   ```java
-  final boolean useKey = Boolean.TRUE.equals(getPipelineContext().getKey());
-  // ...
-  if (useKey)
-      ops.send(KafkaConstants.CST_TOPIC_KAFKA_REQ, message.getKey(), message.getValue());
-  else
-      ops.send(KafkaConstants.CST_TOPIC_KAFKA_REQ, message.getValue());
+  final boolean useKey = Boolean.TRUE.equals(context.getKey());
+  final int partitionCount = kafkaSandbox.getTopicConfig(target).partitions();
+  template.executeInTransaction(ops -> {
+      int partitionIndex = 0;
+      for (Map.Entry<String, String> outboundMessage : outbound) {
+          final String  key       = useKey ? outboundMessage.getKey() : null;
+          final Integer partition = useKey ? null : (partitionIndex++ % partitionCount);
+          ops.send(new ProducerRecord<>(target, partition, key, outboundMessage.getValue()));
+      }
+      return null;
+  });
   ```
 
-  The key is the **product id** (`String.valueOf(request.getProductId())`). With the flag on, all requests for one product hash to the same partition → ordered, key-hash partitioning. With it off, the producer spreads records across partitions (round-robin/sticky) → no per-product ordering. All sends occur in a single Kafka transaction (`executeInTransaction`), and the listener reads `read_committed`.
+  The key is the **product id** (`String.valueOf(request.getProductId())`). With the flag on, all requests for one product hash to the same partition → ordered, key-hash partitioning. With it off, the record carries **no key and an explicit partition number** computed round-robin over the topic's partition count. This is deliberate: because the whole batch is sent inside **one** Kafka transaction (one batch window), Kafka's default sticky partitioner would otherwise place every keyless record on a *single* partition, silently serializing processing on one listener thread and hiding the concurrency anomalies the sandbox is meant to expose. The target topic is `APP-Kafka-Requests` (direct path) or `APP-Flink-requests` when the `flink` flag is on. The listener (and the Flink source) read with `isolation.level=read_committed`.
 
-- **A single, focused processing topic.** The pipeline uses one topic, `APP-Kafka-Requests` (`CST_TOPIC_KAFKA_REQ` in [`KafkaConstants`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaConstants.java)), with a matching `-dlt` dead-letter topic. A separate topic exists for the Flink leg (`APP-Flink-requests`, `CST_TOPIC_FLINK_REQ`, also with a `-dlt` companion). This is a thin-pipe-leaning layout: each topic has a clear purpose and contract rather than multiplexing unrelated event types.
+- **A single, focused processing topic per path.** The direct path uses `APP-Kafka-Requests` (`CST_TOPIC_KAFKA_REQ` in [`Constants`](../src/main/java/org/rd/fullstack/springbooteda/util/Constants.java)), with a matching `APP-Kafka-Requests-dlt` dead-letter topic. A separate topic exists for the Flink path (`APP-Flink-requests`, `CST_TOPIC_FLINK_REQ`, also with a `-dlt` companion). This is a thin-pipe-leaning layout: each topic has a clear purpose and contract rather than multiplexing unrelated event types.
 
-- **Partition count vs concurrency is explicit and capped.** In [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) the processor topic is created with **8 partitions**, and the listener factory sets container `concurrency` from the sandbox config:
+- **Partition count vs concurrency is explicit.** In [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) both topics are created with **8 partitions** (`KafkaConstants.CST_NBR_TOPICS_PARTITIONS`) and 1 replica, and the listener factory sets container `concurrency` from the sandbox config:
 
   ```java
   factory.setConcurrency(kafkaSandbox().getCfg().concurrency());
   ```
 
-  [`KafkaSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) warns when requested concurrency exceeds the partition count, because the surplus threads would never receive a partition — the `min(partitions, concurrency)` ceiling in action. The default concurrency is defined by the CST_NBR_CONCURRENCY constant in the project.
+  The value comes from `org.rd.fullstack.springbooteda.kafka.sandbox.concurrency` in `application.yml` (**8** by default, i.e. one thread per partition); the builder fallback is `KafkaConstants.CST_NBR_CONCURRENCY_DEFAULT` (3). [`KafkaSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) logs a warning when a listener it builds itself (`setupMessageListener(...)` / `setupShareMessageListener(...)`) requests more threads than partitions — the `min(partitions, concurrency)` ceiling in action.
 
-- **Consumer-side context shows ordering effects.** [`KafkaPipelineListener.listen(...)`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) logs the topic, partition and offset for every record, so you can watch how keyed vs unkeyed publishing changes which partition a given product's records land on, and how that interacts with the configured concurrency. Processing is delegated to [`PipelineSrv.handle(...)`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) inside its own transaction.
+- **Consumer-side context shows ordering effects.** [`KafkaPipelineListener.listen(...)`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) logs (at DEBUG level) the topic, partition and offset for every record, so you can watch how keyed vs unkeyed publishing changes which partition a given product's records land on, and how that interacts with the configured concurrency. Processing is delegated to [`PipelineSrv.handle(...)`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java), which takes a Hazelcast per-client lock and then calls [`ProcessorSrv.process(...)`](../src/main/java/org/rd/fullstack/springbooteda/srv/ProcessorSrv.java) in its own JPA transaction.
+
+- **Rebalance protocol.** Every consumer built by the sandbox (including the `@KafkaListener` factory) sets `group.protocol=consumer`, i.e. the broker-driven rebalance protocol of **KIP-848**. See [Kafka KIPs used by this project](./kafka_kips.md).
 
 ```mermaid
 flowchart LR
     UI[UI: key flag] --> PC[PipelineContext.key]
     PC --> Pub[PipelineSrv.publish]
-    Pub -->|useKey = true| K[send topic, productId, payload]
-    Pub -->|useKey = false| NK[send topic, payload]
+    Pub -->|useKey = true| K[send topic, key=productId, partition=null]
+    Pub -->|useKey = false| NK[send topic, key=null, partition=i % 8]
     K --> T[(APP-Kafka-Requests<br/>8 partitions)]
     NK --> T
-    T --> L[KafkaListener<br/>concurrency = 3]
-    L --> Proc[ProcessorSrv]
+    T --> L[KafkaListener<br/>concurrency = 8]
+    L --> H[PipelineSrv.handle<br/>Hazelcast client lock]
+    H --> Proc[ProcessorSrv]
 ```
 
 For how partitioning interacts with elastic scaling and pod shutdown on EKS, see the related note [dist_scale_and_shutdown.md](./dist_scale_and_shutdown.md).
@@ -207,6 +215,7 @@ For how partitioning interacts with elastic scaling and pod shutdown on EKS, see
 
 **Don't**
 
+- Don't rely on the default partitioner to spread keyless records evenly inside a single transaction or batch window; it is sticky.
 - Don't assume a key gives you global ordering — it gives ordering only within one partition.
 - Don't pick a low-cardinality or skewed key; it creates hot partitions and caps throughput.
 - Don't expect more consumer threads than partitions to add throughput — the extras idle.

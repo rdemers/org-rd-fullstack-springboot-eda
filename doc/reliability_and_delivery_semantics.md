@@ -91,14 +91,23 @@ Producer idempotence prevents **duplicates caused by producer retries**. It does
 - a record produced again after consumer redelivery;
 - repeated effects in a database or remote service.
 
-Current Kafka clients enable idempotence by default when no conflicting configuration is present. The project sets it explicitly so the intended behaviour remains visible:
+Since Kafka 3.0 ([KIP-679](./kafka_kips.md#kip-679--strongest-producer-delivery-guarantee-by-default)) clients enable idempotence and `acks=all` by default when no conflicting configuration is present. [`ConfigProvider.buildProducerConfig(...)`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/ConfigProvider.java) sets `acks=all` explicitly and leaves idempotence to that default; it sets `enable.idempotence=true` explicitly only for **transactional** producers:
 
 ```java
-props.put(ProducerConfig.ACKS_CONFIG,               "all");
-props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
-props.put(ProducerConfig.RETRIES_CONFIG,            5);
-props.put(ProducerConfig.RETRY_BACKOFF_MS_CONFIG,   100);
+props.put(ProducerConfig.ACKS_CONFIG,               KafkaConstants.CST_ACKS_CONFIG);              // "all"
+props.put(ProducerConfig.RETRIES_CONFIG,            KafkaConstants.CST_RETRIES_CONFIG);           // 5
+props.put(ProducerConfig.LINGER_MS_CONFIG,          KafkaConstants.CST_LINGER_MS_CONFIG);         // 1
+props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, KafkaConstants.CST_REQUEST_TIMEOUT_MS_CONFIG); // 2000
+props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG,       KafkaConstants.CST_MAX_BLOCK_MS_CONFIG);      // 5000
+props.put(ProducerConfig.RETRY_BACKOFF_MS_CONFIG,   KafkaConstants.CST_RETRY_BACKOFF_MS_CONFIG);  // 100
+
+trxID.ifPresent(id -> {
+    props.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG,   id);
+    props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+});
 ```
+
+> Note that with `request.timeout.ms=2000` the default `delivery.timeout.ms` (120 s) is still the effective upper bound for a send, since it must be ≥ `linger.ms + request.timeout.ms`. Topic-level `extraProducerProps` can override any of these values.
 
 Idempotence requires `acks=all`, `retries>0` and `max.in.flight.requests.per.connection<=5`. Setting the last property to `1` is therefore not required to preserve per-partition order when idempotence is enabled, and can unnecessarily reduce throughput.
 
@@ -137,7 +146,7 @@ while (true) {
 }
 ```
 
-Transactions require a `transactional.id`, which also enables producer idempotence. Concurrent application instances must not share the same producer identity; with Spring Kafka, the `transactionIdPrefix` must be unique per application instance. Reusing an identity across producer sessions lets Kafka complete or abort earlier transactions and fence a stale producer. Timed-out transactions are aborted rather than resumed.
+Transactions require a `transactional.id`, which also enables producer idempotence ([KIP-98](./kafka_kips.md#kip-98--idempotent-producer-and-transactions); consumer-group-aware fencing comes from [KIP-447](./kafka_kips.md#kip-447--producer-scalability-for-exactly-once-semantics)). Concurrent application instances must not share the same producer identity; with Spring Kafka, the `transactionIdPrefix` must be unique per application instance. Reusing an identity across producer sessions lets Kafka complete or abort earlier transactions and fence a stale producer. Timed-out transactions are aborted rather than resumed.
 
 By default, Kafka's production-oriented transaction-topic settings assume at least three brokers. Development clusters can lower the transaction-state replication settings, but doing so weakens fault tolerance.
 
@@ -178,29 +187,34 @@ This project uses the plain consumer and producer APIs for its inventory pipelin
 
 When a listener throws an exception, Spring Kafka's `DefaultErrorHandler` can redeliver the failed record according to a `BackOff` policy. When retries are exhausted, a recoverer such as `DeadLetterPublishingRecoverer` can publish the record to a dead-letter topic (DLT).
 
-This project builds the handler in `KafkaSandbox` with a `FixedBackOff`:
+This project builds the handler in `KafkaSandbox.buildErrorHandler(...)` (exposed through `getErrorHandler(topic)`) with a `FixedBackOff`. The DLT is resolved **per record** from `record.topic()`, so one handler can be shared by a container factory serving several topics without ever routing a record to the DLT of another topic:
 
 ```java
 DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
-    dltTemplate,
-    (record, ex) -> new TopicPartition(
-        template.getDefaultTopic(), KafkaConstants.CST_PARTITION_DLT));
+    producerRecord -> this.<Object, Object>getKafkaTemplate(producerRecord.topic(), false),
+    false,
+    (record, ex) -> resolveDltPartition(record.topic()));   // <dlt>, partition -1 (Kafka chooses)
 recoverer.setAppendOriginalHeaders(true);
 recoverer.setRetainExceptionHeader(true);
+recoverer.setFailIfSendResultIsError(true);     // a failed DLT send fails the recovery
+recoverer.setThrowIfNoDestinationReturned(false); // no DLT for the topic: log and skip
 
 DefaultErrorHandler errorHandler =
-    new DefaultErrorHandler(
-        recoverer,
-        new FixedBackOff(retryInterval, retryAttempts));
+    new DefaultErrorHandler(recoverer, new FixedBackOff(retryInterval, retryAttempts));
+errorHandler.setCommitRecovered(true);            // commit the recovered offset (MANUAL_IMMEDIATE)
 errorHandler.addNotRetryableExceptions(IllegalArgumentException.class);
 ```
+
+The defaults are `retryInterval = 250 ms` and `retryAttempts = 1` (`KafkaConstants.CST_RETRY_INTERVAL` / `CST_RETRY_ATTEMPTS`), i.e. two delivery attempts in total. `ProcessorSrv.sanityCheck(...)` throws `IllegalArgumentException` for an invalid header, a footer signature mismatch or an unknown request, so those records skip the retry and go straight to the DLT. The DLT template is non-transactional.
 
 Important behaviours:
 
 - The second `FixedBackOff` argument counts **retries**, not total delivery attempts. A value of `1` means the initial delivery plus one retry.
 - Non-retryable exceptions go directly to the recoverer. This is appropriate for poison records that cannot succeed without correction.
 - A DLT is a recovery workflow, not proof of successful business processing. Monitor it and define how records are inspected, corrected and replayed.
-- With manual acknowledgement, verify how the recovered source offset is committed. For example, `DefaultErrorHandler` has a `commitRecovered` option for `MANUAL_IMMEDIATE`; the exact choice must match the desired DLT replay behaviour.
+- With manual acknowledgement, verify how the recovered source offset is committed. This project enables `DefaultErrorHandler.setCommitRecovered(true)`, so once a record is in the DLT its source offset is committed and it is not redelivered from the source topic.
+- **Share groups** do not use `DefaultErrorHandler`. The share container factory uses a `ShareConsumerRecordRecoverer` (`KafkaSandbox.getShareConsumerRecordHandler(...)`): on listener exception the record is copied to the DLT of its source topic and `REJECT`-ed; if the DLT publication fails it is `RELEASE`-d so the broker redelivers it (bounded by the share group delivery-count limit). Kafka 4.4 adds broker-side DLQs for share groups ([KIP-1191](./kafka_kips.md#kip-1191--dead-letter-queues-for-share-groups)), not used here.
+- **Flink path.** Records consumed by the Flink job do not go through the Spring container: [`FlinkSrv.processFromFlink(...)`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) retries in-process with the same policy (2 attempts, 250 ms apart) and then publishes the raw value to `APP-Flink-requests-dlt` with a `flink-dlt-cause` header.
 
 ## Poll and batch sizing
 
@@ -213,18 +227,18 @@ Important behaviours:
 
 `max.poll.records` limits the records returned by one `poll()`; it does not change the consumer's underlying fetch size. Size it so that worst-case processing remains comfortably below `max.poll.interval.ms`.
 
-This project sets `MAX_POLL_RECORDS = 10` (`CST_MAX_POLL_RECORDS`) to bound processing time and the duplicate window under its simulated per-record latency.
+This project sets `max.poll.records=10` (`KafkaConstants.CST_MAX_POLL_RECORDS`) to bound processing time and the duplicate window under its simulated per-record latency.
 
 ## How this project applies these concepts
 
 The inventory pipeline uses an **atomic Kafka publish followed by at-least-once, idempotent consumption**:
 
-- **Transactional, idempotent publish** — [`PipelineSrv.publish()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) obtains a transactional template (`getKafkaTemplate(topic, true)`) and sends eligible requests inside `template.executeInTransaction(...)`. Serialization is performed before the transaction. `nbrPublished` is updated only after a successful commit. [`KafkaSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) gives each transactional template a unique producer identity.
-- **Explicit producer durability** — [`KafkaConfig.producerConfigs()`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) sets `enable.idempotence=true`, `acks=all` and bounded retries so the producer paths share the same intent.
+- **Transactional, idempotent publish** — [`PipelineSrv.publish()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) obtains a transactional template (`getKafkaTemplate(topic, true)`) and sends eligible requests inside `template.executeInTransaction(...)`. Serialization is performed before the transaction. `nbrPublished` is updated only after a successful commit. [`KafkaSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) gives each transactional template a unique, **random** `transactional.id` (`ks-trx-<UUID>`): writes are atomic, but there is no zombie fencing across restarts (that would need a stable id).
+- **Explicit producer durability** — [`ConfigProvider.buildProducerConfig(...)`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/ConfigProvider.java) sets `acks=all`, `retries=5` and short timeouts for every producer built by the sandbox; idempotence comes from the client default (KIP-679) and is forced on for transactional producers.
 - **At-least-once consumption** — [`KafkaPipelineListener.listen()`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) delegates to `PipelineSrv.handle()` and acknowledges only after successful processing. The container uses `AckMode.MANUAL_IMMEDIATE` with `enable.auto.commit=false`; a crash before the acknowledgement can replay the record.
-- **Idempotent database processing** — [`PipelineSrv.process()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) runs in a separate `@Transactional` bean and skips requests whose `Result` is no longer `PENDING` or `BACK_ORDER`. Under the project's state-transition and database-concurrency rules, a redelivery therefore becomes a no-op. The JPA transaction rolls back on failure.
-- **Committed-read isolation** — [`KafkaConfig.consumerConfigs()`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) sets `isolation.level=read_committed`, so the listener does not see aborted records from the transactional producer.
-- **Retry and DLT** — the [`DefaultErrorHandler`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) retries with `FixedBackOff` and routes exhausted records through `DeadLetterPublishingRecoverer`. A `RetryListener` records recovery events.
+- **Idempotent database processing** — [`ProcessorSrv.process()`](../src/main/java/org/rd/fullstack/springbooteda/srv/ProcessorSrv.java) runs in a separate `@Transactional` bean (called from `PipelineSrv.handle()` under a Hazelcast per-client lock) and skips requests whose `Result` is no longer `PENDING` or `BACK_ORDER`. Under the project's state-transition and database-concurrency rules, a redelivery therefore becomes a no-op. The JPA transaction rolls back on failure.
+- **Committed-read isolation** — [`ConfigProvider.buildConsumerConfig(...)`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/ConfigProvider.java) sets `isolation.level=read_committed` (the Flink `KafkaSource` sets it too), so the listener does not see aborted records from the transactional producer.
+- **Retry and DLT** — the `DefaultErrorHandler` built by [`KafkaSandbox.getErrorHandler(...)`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) and registered by [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) retries with `FixedBackOff` and routes exhausted records through `DeadLetterPublishingRecoverer`. A `RetryListener` registered by `KafkaPipelineListener` counts recoveries as processed-with-error.
 - **Bounded polls** — `max.poll.records=10`, defined in [`KafkaConstants`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaConstants.java), limits the processing time and redelivery window for one poll.
 
 The result is not a single distributed exactly-once transaction. The publish is atomic inside Kafka; the consumer is intentionally at-least-once; and the database processing is designed so that redeliveries do not repeat the business transition.

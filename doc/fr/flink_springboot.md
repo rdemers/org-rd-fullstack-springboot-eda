@@ -329,7 +329,7 @@ La création de l'artefact dépend de l'interface prise en charge :
 
 ## Application des modèles dans ce projet
 
-Le projet fournit [`FlinkSandbox`](../../src/main/java/org/rd/fullstack/springbooteda/util/flink/FlinkSandbox.java) comme chemin Flink optionnel. Sa conception cible devrait respecter le modèle de séparation privilégié :
+Le projet fournit [`FlinkSandbox`](../../src/main/java/org/rd/fullstack/springbooteda/util/flink/FlinkSandbox.java) (le `MiniCluster` embarqué) et [`FlinkSrv`](../../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) (le chemin Flink optionnel : `KafkaSource` sur `APP-Flink-requests` → `ProcessorSink`). **L'implémentation actuelle ne suit pas le modèle de séparation ci-dessous** : le sink rappelle le `FlinkSrv` géré par Spring au moyen d'un pont intra-JVM publié dans `System.getProperties()`, ce qui ne fonctionne que parce que le MiniCluster s'exécute dans la JVM de l'application (voir [Guide Flink — MiniCluster in-JVM vs cluster Flink réel](./guides_flink.md#minicluster-in-jvm-vs-cluster-flink-réel)). Sa conception cible devrait respecter le modèle de séparation privilégié :
 
 - transmettre à la tâche uniquement des valeurs de configuration sérialisables et non secrètes;
 - garder les beans Spring, les entités JPA et les repositories hors des opérateurs sérialisés;

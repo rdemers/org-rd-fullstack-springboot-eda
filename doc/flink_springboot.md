@@ -329,7 +329,7 @@ Packaging depends on the supported surface:
 
 ## How this project applies the patterns
 
-The project provides [`FlinkSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/flink/FlinkSandbox.java) as the optional Flink path. Its target design should follow the preferred separation model:
+The project provides [`FlinkSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/flink/FlinkSandbox.java) (the embedded `MiniCluster`) and [`FlinkSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) (the optional Flink path: `KafkaSource` on `APP-Flink-requests` → `ProcessorSink`). **The current implementation does not follow the separation model below**: the sink calls back into the Spring-managed `FlinkSrv` through an in-JVM bridge published in `System.getProperties()`, which works only because the MiniCluster runs inside the application JVM (see [Flink guide — In-JVM MiniCluster vs. a real Flink cluster](./flink_guides.md#in-jvm-minicluster-vs-a-real-flink-cluster)). Its target design should follow the preferred separation model:
 
 - pass serializable, non-secret configuration values to the job;
 - keep Spring beans, JPA entities and repositories outside serialized operators;
@@ -362,4 +362,4 @@ Before targeting Confluent Cloud, adapt the pipeline to a supported Flink SQL, T
 - [Apache Flink — JDBC connector guarantees](https://nightlies.apache.org/flink/flink-docs-stable/docs/connectors/datastream/jdbc/)
 - [Apache Flink — Debugging classloading](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/debugging/debugging_classloading/)
 - [Spring Boot — Executable archive packaging](https://docs.spring.io/spring-boot/maven-plugin/packaging.html)
-- Related guide: [Consumer Acknowledgement and Idempotency](./consumer_acknowledgement_and_idempotency.md)
+- Related guide: [Consumer Acknowledgement and Idempotency](./consumer_acknowledgement_and_idempotency.md)

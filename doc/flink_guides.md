@@ -28,11 +28,11 @@ The operations pipeline can run requests through one of two paths, selected by t
 | Mode | Flow |
 |---|---|
 | **Flink OFF** (direct) | `PipelineSrv.publish()` → `APP-Kafka-Requests` → `KafkaPipelineListener.listen()` (`@KafkaListener`) → `PipelineSrv.handle()` → `ProcessorSrv.process()` |
-| **Flink ON** | `PipelineSrv.publish()` → `APP-Flink-requests` → **Flink job** → **`ProcessorSink`** → `FlinkService.processFromFlink()` → `PipelineSrv.handle()` → `ProcessorSrv.process()` |
+| **Flink ON** | `PipelineSrv.publish()` → `APP-Flink-requests` → **Flink job** → **`ProcessorSink`** → `FlinkSrv.processFromFlink()` → `PipelineSrv.handle()` → `ProcessorSrv.process()` |
 
 Both paths converge on the same per-record handler, [`PipelineSrv.handle()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) (per-client Hazelcast lock + transactional `ProcessorSrv.process()` + completion counting), so the business processing, locking and stats behave identically. Only the *transport* differs.
 
-> **Decomposition.** The pipeline is split across three beans: [`PipelineSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) is the path-agnostic **core** (start/publish/handle/state/stats/pause); [`KafkaPipelineListener`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) owns the direct **Kafka** path (`@KafkaListener` + DLT retry observer); [`FlinkService`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) owns the **Flink** path (job lifecycle + `processFromFlink` + Flink DLT). The two transport beans depend on the core (for `handle()`); the core depends on neither — pause/resume is signalled through events.
+> **Decomposition.** The pipeline is split across three beans: [`PipelineSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) is the path-agnostic **core** (start/publish/handle/state/stats/pause); [`KafkaPipelineListener`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) owns the direct **Kafka** path (`@KafkaListener` + DLT retry observer); [`FlinkSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) owns the **Flink** path (job lifecycle + `processFromFlink` + Flink DLT). The two transport beans depend on the core (for `handle()`); the core depends on neither — pause/resume is signalled through events.
 
 ```mermaid
 flowchart LR
@@ -42,40 +42,40 @@ flowchart LR
     FIN --> JOB["Flink job (KafkaSource)"]
     JOB --> SINK["ProcessorSink (sink)"]
     LIS --> HAN["PipelineSrv.handle()"]
-    SINK -->|"FlinkService.processFromFlink()"| HAN
+    SINK -->|"FlinkSrv.processFromFlink()"| HAN
     HAN --> PROC["ProcessorSrv.process() @Transactional"]
     HAN -. on failure .-> DLT[("APP-...-dlt")]
 ```
 
-> **Note.** The Flink job's KafkaSource is a *separate consumer* from the `@KafkaListener` — different consumer group, different topic. The two never compete. In direct mode the Flink job is idle (nothing is published to `APP-Flink-requests`); in Flink mode the `@KafkaListener` is idle (nothing is published to `APP-Kafka-Requests`).
+> **Note.** The Flink job's KafkaSource is a *separate consumer* from the `@KafkaListener` — different topic, and although it is configured with the same `group.id` (`APP-Topic-Group`), the Flink Kafka source does not join the group (it assigns the partitions itself and only uses the group id to commit offsets on checkpoints). The two never compete. In direct mode the Flink job is idle (nothing is published to `APP-Flink-requests`); in Flink mode the `@KafkaListener` is idle (nothing is published to `APP-Kafka-Requests`).
 
 ## Enabling the option
 
-**Frontend** — [`frontend/app/pages/operations/index.vue`](../src/frontend/app/pages/operations/index.vue) adds a `flink` switch (icon `mdi-pipe`, labels `operations.flink` / `operations.flink-desc` in `en_CA.json` / `fr_CA.json`). Its value is included in the `PipelineContext` sent to `POST /pipeline/start` and is re-hydrated on mount like the other options.
+**Frontend** — [`frontend/app/pages/operations/index.vue`](../src/frontend/app/pages/operations/index.vue) adds a `flink` switch (icon `mdi-pipe`, labels `operations.flink` / `operations.flink-desc` in `en_CA.json` / `fr_CA.json`). Its value is included in the `PipelineContext` sent to `POST /api/pipeline/start` and is re-hydrated on mount like the other options.
 
 **Backend** — [`PipelineSrv.publish()`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) reads the flag once and routes accordingly:
 
 ```java
 final boolean flink  = Boolean.TRUE.equals(context.getFlink());
-final String  target = flink ? KafkaConstants.CST_TOPIC_FLINK_REQ
-                             : KafkaConstants.CST_TOPIC_KAFKA_REQ;
+final String  target = flink ? Constants.CST_TOPIC_FLINK_REQ
+                             : Constants.CST_TOPIC_KAFKA_REQ;
 ```
 
-Everything else in `publish()` (the single Kafka transaction, the optional `key`/`replay` headers, the `nbrPublished` count) is unchanged; only the destination topic changes.
+Everything else in `publish()` (the single Kafka transaction, the optional `key` and round-robin partitioning, the `replayId` written in the event envelope, the `nbrPublished` count) is unchanged; only the destination topic changes.
 
 ## The Flink job
 
-[`FlinkService`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) builds and submits the job once, on `ApplicationReadyEvent`, against the embedded `MiniCluster` (`createRemoteEnvironment(host, port)`):
+[`FlinkSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) builds and submits the job once, on `ApplicationReadyEvent`, against the embedded `MiniCluster` (`createRemoteEnvironment(host, port)`):
 
-- **Source** — `KafkaSource` on `APP-Flink-requests`, `value-only` (`SimpleStringSchema`), group id = the Kafka sandbox UUID, `OffsetsInitializer.earliest()`.
+- **Source** — `KafkaSource` on `APP-Flink-requests`, `value-only` (`SimpleStringSchema`), group id `APP-Topic-Group` (`Constants.CST_TOPIC_GROUP`), `OffsetsInitializer.earliest()`, `isolation.level=read_committed` (so the records of the transactional publish are only seen once committed), no watermarks. The Flink Kafka source assigns partitions itself; KIP-848's `group.protocol` does not apply to it.
 - **Transform** — none. The records are the serialized JSON requests; they pass through **unchanged** so the processor can deserialize them.
 - **Sink** — `ProcessorSink` (sink2 API), which calls the processor directly.
 
-Because the records carry no Kafka key through the `value-only` source/sink, key-based partitioning and the `replay-id`/`batch-id` headers do **not** survive the Flink hop (if they are not included in the payload). Per-client correctness is still guaranteed because the Hazelcast lock keys on `personId`, which is recomputed from the payload inside `handle()`.
+Because the records go through a `value-only` source, the Kafka **key** (and therefore key-based per-product ordering) does **not** survive the Flink hop: records are spread over the job's parallel subtasks. The event envelope (`EventHeader` with `eventId`/`batchId`/`replayId`, `EventFooter` with the signature) is part of the JSON **value**, so it does survive, and the idempotency checks behave as on the direct path. Per-client correctness is still guaranteed because the Hazelcast lock keys on `personId`, which is recomputed from the payload inside `handle()`.
 
 ## Calling the processor from a Flink operator (the in-JVM bridge)
 
-A Flink operator cannot be given a Spring bean directly: Flink **serializes** operators and ships them to TaskManagers, and a JPA-backed `@Service` is not serializable. The sink therefore holds *no* Spring reference and resolves the target at runtime from a **cross-classloader bridge**. `FlinkService` publishes **itself** (it owns `processFromFlink`, which delegates to `PipelineSrv.handle()`):
+A Flink operator cannot be given a Spring bean directly: Flink **serializes** operators and ships them to TaskManagers, and a JPA-backed `@Service` is not serializable. The sink therefore holds *no* Spring reference and resolves the target at runtime from a **cross-classloader bridge**. `FlinkSrv` publishes **itself** (it owns `processFromFlink`, which delegates to `PipelineSrv.handle()`):
 
 ```java
 // Resolves the bridge consumer from the JVM-global bridge. A no-op once resolved;
@@ -94,9 +94,9 @@ private void resolveBridge() throws IOException {
 }
 ```
 
-The naive approach — a `private static volatile PipelineSrv pipelineSrvRef` set in `startJob()` and read in the sink — **fails under Spring Boot DevTools.** DevTools loads the application beans in a throwaway `RestartClassLoader`, but the MiniCluster task threads resolve `FlinkService` through a *different* (base) classloader. The static set on the Spring-side copy of the class is `null` on the copy the task threads see, so the sink logs `...not wired...; dropping record` and silently drops every message (the job stays RUNNING — no error).
+The naive approach — a `private static volatile PipelineSrv pipelineSrvRef` set in `startJob()` and read in the sink — **fails under Spring Boot DevTools.** DevTools loads the application beans in a throwaway `RestartClassLoader`, but the MiniCluster task threads resolve `FlinkSrv` through a *different* (base) classloader. The static set on the Spring-side copy of the class is `null` on the copy the task threads see, so the sink logs `...not wired...; dropping record` and silently drops every message (the job stays RUNNING — no error).
 
-The bridge above avoids that two ways: (1) the carrier is `System.getProperties()`, held by the **bootstrap classloader**, so it has a *single identity across every classloader*; (2) invocation is **reflective**, dispatching on the object's own class, so no shared `FlinkService` type identity between the two classloaders is required. The resolved target is still the real Spring-managed `FlinkService`, whose `processFromFlink` delegates to the AOP-proxied `PipelineSrv.handle()`, so `ProcessorSrv.process()`'s `@Transactional` semantics apply on the Flink task thread.
+The bridge above avoids that two ways: (1) the carrier is `System.getProperties()`, held by the **bootstrap classloader**, so it has a *single identity across every classloader*; (2) what is published is a lambda typed as the JDK interface `java.util.function.Consumer<String>` (also loaded by the bootstrap classloader) that calls `processFromFlink(value)`, so no shared `FlinkSrv` type identity between the two classloaders is required. Checked exceptions are wrapped in a `RuntimeException` by the lambda and unwrapped by the sink writer into an `IOException`. The resolved target is still the real Spring-managed `FlinkSrv`, whose `processFromFlink` delegates to the AOP-proxied `PipelineSrv.handle()`, so `ProcessorSrv.process()`'s `@Transactional` semantics apply on the Flink task thread.
 
 ## In-JVM MiniCluster vs. a real Flink cluster
 
@@ -118,7 +118,7 @@ On a real cluster, operators run in **separate TaskManager JVMs**, usually on **
 
 ## Fault tolerance: checkpointing and restart
 
-[`FlinkService.startJob()`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) enables checkpointing and a bounded restart strategy:
+[`FlinkSrv.startJob()`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) enables checkpointing and a bounded restart strategy:
 
 ```java
 // All tunables are injected from application.yml — see the Configuration reference below.
@@ -174,21 +174,22 @@ Depending on how strict you need the guarantee, from lightest to heaviest:
 
 ## Dead-Letter handling on the Flink path
 
-The Flink path mirrors the direct path's `DefaultErrorHandler` → DLT behaviour, implemented inside [`FlinkService.processFromFlink()`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java):
+The Flink path mirrors the direct path's `DefaultErrorHandler` → DLT behaviour, implemented inside [`FlinkSrv.processFromFlink()`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java):
 
 1. **Bounded retry** — `CST_RETRY_ATTEMPTS + 1` attempts with `CST_RETRY_INTERVAL` (250 ms) back-off, reusing the Kafka path's constants for parity.
 2. **Success** → completion counted via `PipelineSrv.handle()` (`recordProcessed(false)`).
 3. **Retries exhausted** → `sendToFlinkDlt(value, cause)` then `PipelineSrv.recordProcessed(true)`. The job **survives** the poison record and the pipeline can still reach completion (`EXCEPTION`, since errors > 0) — exactly like the Kafka path's `RetryListener.recovered`.
-4. **DLT publish itself fails** (genuine infrastructure problem) → the exception propagates, the restart strategy applies, and the record is replayed from the last checkpoint.
+4. **DLT publish itself fails** (genuine infrastructure problem) → in the current code the failure is **logged and swallowed** inside `sendToFlinkDlt()` (the send is awaited up to 10 s), and the record is still counted as processed-with-error. The record is therefore **not** replayed from the checkpoint; it is only traceable through the logs and the batch `.trx` file. (The Javadoc of `processFromFlink` describes a propagating behaviour; the implementation does not match it; aligning one with the other is a code change.)
 
-`sendToFlinkDlt()` publishes **transactionally** (like the direct path's DLT recoverer, so the dead-lettered record is visible to `read_committed` consumers) to **`APP-Flink-requests-dlt`** (the DLT paired with the Flink source topic, created in `KafkaConfig`), attaching the failure cause in a `flink-dlt-cause` header.
+`sendToFlinkDlt()` publishes with the **non-transactional** template (`getKafkaTemplate(dlt, false)`, like the direct path's DLT recoverer; non-transactional records are visible to `read_committed` consumers immediately) to **`APP-Flink-requests-dlt`** (the DLT paired with the Flink source topic, created in `KafkaConfig`), with a `null` key and the failure cause (`<exception class>: <message>`) in a `flink-dlt-cause` header.
 
 | Aspect | Direct path (Kafka) | Flink path |
 |---|---|---|
-| Retry | `DefaultErrorHandler` (1 retry, 250 ms) | loop in `FlinkService.processFromFlink` (same values) |
+| Retry | `DefaultErrorHandler` (1 retry, 250 ms) | loop in `FlinkSrv.processFromFlink` (same values) |
 | DLT topic | `APP-Kafka-Requests-dlt` | `APP-Flink-requests-dlt` |
 | Error count | `recordProcessed(true)` (RetryListener) | `recordProcessed(true)` |
-| DLT publish | transactional | transactional |
+| DLT publish | non-transactional, failure fails the recovery (`setFailIfSendResultIsError(true)`) | non-transactional, failure logged and swallowed |
+| DLT headers | Spring Kafka `kafka_dlt-*` headers (original topic/partition/offset, exception) | `flink-dlt-cause` only |
 
 > The retry back-off runs `Thread.sleep` on the Flink task thread (acceptable for the sandbox — the same nature as the optional latency feature).
 
@@ -196,9 +197,9 @@ The Flink path mirrors the direct path's `DefaultErrorHandler` → DLT behaviour
 
 The direct path pauses by calling `container.pause()/resume()` on the `@KafkaListener` (done in `KafkaPipelineListener`). Flink has **no equivalent lightweight pause** of a running source, so the closest equivalent is **stop-with-savepoint** (a true pause: the job is stopped with a savepoint and later restarted from it).
 
-**Trigger & decoupling.** `PipelineSrv.setPause()` updates the pause flag, then publishes a [`KafkaListenerPauseEvent`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaListenerPauseEvent.java) (always — a harmless no-op in Flink mode, where the listener carries no records) and — **only when the Flink option is on** — a [`FlinkPauseEvent`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkPauseEvent.java). `KafkaPipelineListener` and `FlinkService` listen for their respective events. Routing both through events keeps the dependencies one-directional: those two beans depend on `PipelineSrv` (for `handle()`), so the core must **not** depend back on them (that would be a bean cycle).
+**Trigger & decoupling.** `PipelineSrv.setPause()` updates the pause flag, then publishes a [`KafkaListenerPauseEvent`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaListenerPauseEvent.java) (always — a harmless no-op in Flink mode, where the listener carries no records) and — **only when the Flink option is on** — a [`FlinkPauseEvent`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkPauseEvent.java). `KafkaPipelineListener` and `FlinkSrv` listen for their respective events. Routing both through events keeps the dependencies one-directional: those two beans depend on `PipelineSrv` (for `handle()`), so the core must **not** depend back on them (that would be a bean cycle).
 
-**Pause** — `FlinkService.pause()` checks the job is `RUNNING`, then:
+**Pause** — `FlinkSrv.pause()` checks the job is `RUNNING`, then:
 
 ```java
 pausedSavepoint = client.stopWithSavepoint(false, dir, SavepointFormatType.CANONICAL)
@@ -206,7 +207,7 @@ pausedSavepoint = client.stopWithSavepoint(false, dir, SavepointFormatType.CANON
 client = null;
 ```
 
-**Resume** — `FlinkService.resume()` rebuilds the job and restores it from the saved path:
+**Resume** — `FlinkSrv.resume()` rebuilds the job and restores it from the saved path:
 
 ```java
 StreamGraph sg = env.getStreamGraph();
@@ -214,13 +215,13 @@ sg.setSavepointRestoreSettings(SavepointRestoreSettings.forPath(pausedSavepoint)
 client = env.executeAsync(sg);
 ```
 
-> **Why the `StreamGraph`?** `StreamExecutionEnvironment.configure()` only reads the savepoint **output directory** (`CheckpointingOptions.SAVEPOINT_DIRECTORY`), *not* the restore path. The restore must be attached via `SavepointRestoreSettings` on the `StreamGraph` — verified against the Flink 1.20 API.
+> **Why the `StreamGraph`?** `StreamExecutionEnvironment.configure()` only reads the savepoint **output directory** (`CheckpointingOptions.SAVEPOINT_DIRECTORY`), *not* the restore path. The restore must be attached via `SavepointRestoreSettings` on the `StreamGraph` — as used with the project's Flink 2.2 dependency (`flink.version` 2.2.1).
 
 **Design notes & limitations:**
 
 - The lifecycle (`startJob` / `onStop` / `pause` / `resume`) is serialized by synchronizing on the service instance, since all mutate the single `client`.
 - `setPause` **blocks** for the duration of the savepoint (possibly a few seconds) — the assumed trade-off versus the instantaneous `container.pause()`.
-- Savepoints are written under the configured `flink.pipeline.savepoint-dir` (blank → `${java.io.tmpdir}/springboot-eda-flink-savepoints`; fine for the sandbox, point at shared/durable storage for a real deployment). See the [Configuration reference](#configuration-reference).
+- Savepoints are written under the configured `flink.pipeline.savepoint-dir` (`./target/flink-savepoints` by default; blank → `${java.io.tmpdir}/springboot-eda-flink-savepoints`; fine for the sandbox, point at shared/durable storage for a real deployment). See the [Configuration reference](#configuration-reference).
 - The savepoint path is held **in memory**: if the application restarts while paused, the path is lost (though the savepoint files remain on disk).
 - Intended to be used in pairs during a run. If the job is not `RUNNING` (already failed/finished), pause is logged and skipped.
 - A *blocking-backpressure* pause (block the sink until resumed) was considered and rejected: a blocked operator cannot process checkpoint barriers, so a long pause would time out checkpoints and could fail the job. Stop-with-savepoint avoids that.
@@ -230,7 +231,7 @@ client = env.executeAsync(sg);
 | Concern | Direct path | Flink path |
 |---|---|---|
 | Transport | `APP-Kafka-Requests` → `KafkaPipelineListener` (`@KafkaListener`) | `APP-Flink-requests` → Flink job → `ProcessorSink` |
-| Business processing | `PipelineSrv.handle()` → `ProcessorSrv.process()` | identical (`FlinkService.processFromFlink` → `PipelineSrv.handle()`) |
+| Business processing | `PipelineSrv.handle()` → `ProcessorSrv.process()` | identical (`FlinkSrv.processFromFlink` → `PipelineSrv.handle()`) |
 | Offset / progress | per-record `ack` after DB commit | per-checkpoint (every 5 s) |
 | Replay window on crash | ~1 in-flight record | ~1 checkpoint interval of records |
 | Retry + DLT | `DefaultErrorHandler` → `…-dlt` | in-`processFromFlink` retry → `APP-Flink-requests-dlt` |
@@ -240,7 +241,7 @@ client = env.executeAsync(sg);
 
 ## Configuration reference
 
-The application Flink job is tuned under `org.rd.fullstack.springbooteda.flink.pipeline.*` in [`application.yml`](../src/main/resources/application.yml) (mirrored in [`src/test/resources/application.yml`](../src/test/resources/application.yml)). The keys are bound in [`FlinkService`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) via `@Value`, the same pattern as the sandbox settings in [`FlinkConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/FlinkConfig.java).
+The application Flink job is tuned under `org.rd.fullstack.springbooteda.flink.pipeline.*` in [`application.yml`](../src/main/resources/application.yml) (mirrored in [`src/test/resources/application.yml`](../src/test/resources/application.yml)). The keys are bound in [`FlinkSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) via `@Value`, the same pattern as the sandbox settings in [`FlinkConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/FlinkConfig.java).
 
 ```yaml
 org:
@@ -251,22 +252,22 @@ org:
           sandbox:        # the embedded MiniCluster engine — see the Sandbox guides
             ...
           pipeline:       # the application job — see below
-            parallelism: 4
+            parallelism: 8
             checkpoint-interval-ms: 5000
             restart-attempts: 3
             restart-delay-ms: 5000
-            savepoint-dir: ""
+            savepoint-dir: "./target/flink-savepoints"
             savepoint-timeout-sec: 60
             status-timeout-sec: 10
 ```
 
 | Key | Default | Meaning | Used by |
 |---|---|---|---|
-| `parallelism` | `4` | Job parallelism (`env.setParallelism`). | job build |
+| `parallelism` | `8` | Job parallelism (`env.setParallelism`). | job build |
 | `checkpoint-interval-ms` | `5000` | Checkpoint period, in ms (`enableCheckpointing`, `AT_LEAST_ONCE`). | [checkpointing](#fault-tolerance-checkpointing-and-restart) |
 | `restart-attempts` | `3` | Bounded `fixed-delay` restart attempts before the job fails. | [restart strategy](#fault-tolerance-checkpointing-and-restart) |
 | `restart-delay-ms` | `5000` | Delay between restart attempts, in ms. | [restart strategy](#fault-tolerance-checkpointing-and-restart) |
-| `savepoint-dir` | `""` | Savepoint base directory. **Blank → `${java.io.tmpdir}/springboot-eda-flink-savepoints`.** Point at durable/shared storage for a real deployment. | [pause/resume](#pause--resume-via-stop-with-savepoint) |
+| `savepoint-dir` | `./target/flink-savepoints` | Savepoint base directory. **Blank → `${java.io.tmpdir}/springboot-eda-flink-savepoints`.** Point at durable/shared storage for a real deployment. | [pause/resume](#pause--resume-via-stop-with-savepoint) |
 | `savepoint-timeout-sec` | `60` | Upper bound for the stop-with-savepoint (pause) wait. | [pause/resume](#pause--resume-via-stop-with-savepoint) |
 | `status-timeout-sec` | `10` | Upper bound for the job-status query before a pause. | [pause/resume](#pause--resume-via-stop-with-savepoint) |
 
@@ -281,7 +282,7 @@ org:
 - **Keep `process()` idempotent.** It is the safety net for every replay (checkpoint recovery, DLT redelivery, savepoint restore).
 - **Treat the stats counter as approximate under recovery.** `recordProcessed()` is not replay-idempotent; if exactness matters, derive completion from DB state (alternative #2).
 - **No transform in the Flink job.** The payload must reach the processor as valid JSON; any map/transform must be JSON-safe.
-- **Savepoint storage defaults to local temp.** Adequate for the sandbox; set `flink.pipeline.savepoint-dir` to durable/shared storage for anything real.
+- **Savepoint storage defaults to a local directory** (`./target/flink-savepoints`). Adequate for the sandbox; set `flink.pipeline.savepoint-dir` to durable/shared storage for anything real.
 - **Pause is a heavyweight operation** here (a savepoint round-trip), gated to Flink mode on purpose to avoid penalising direct-mode pauses.
 
 ### Develop and Debugging
@@ -297,4 +298,4 @@ In practice, troubleshooting relies more heavily on **structured logging**, **me
 - [Sandbox guides](./sandbox_guides.md) — the embedded Kafka / Flink / Hazelcast sandboxes.
 - [Reliability & delivery semantics](./reliability_and_delivery_semantics.md), [Consumer acknowledgement & idempotency](./consumer_acknowledgement_and_idempotency.md) — the direct path's at-least-once and ack model.
 - Apache Flink docs: *Kafka Source — consumer offset committing*, *Checkpointing*, *Savepoints*, *Restart strategies*, *The new Sink API (sink2)*.
-- Source: [`FlinkService`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java), [`PipelineSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java), [`FlinkSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/flink/FlinkSandbox.java), [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java).
+- Source: [`FlinkSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java), [`PipelineSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java), [`FlinkSandbox`](../src/main/java/org/rd/fullstack/springbooteda/util/flink/FlinkSandbox.java), [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java).

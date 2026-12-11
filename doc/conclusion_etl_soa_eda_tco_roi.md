@@ -149,7 +149,8 @@ This repository is a teaching sandbox that intentionally makes the event-driven 
 - transactional, idempotent publication and `read_committed` consumption ([reliability and delivery semantics](./reliability_and_delivery_semantics.md));
 - manual acknowledgement, at-least-once delivery and idempotent processing ([consumer acknowledgement and idempotency](./consumer_acknowledgement_and_idempotency.md));
 - a Hazelcast distributed lock to coordinate per-client balance updates across partitions and pods;
-- bounded retries and a dead-letter path ([architecture and topic design](./architecture_and_topic_design.md));
+- bounded retries and a dead-letter path ([reliability and delivery semantics](./reliability_and_delivery_semantics.md#consumer-retries-back-off-and-dead-letter-topics));
+- protocol-level choices that evolve with Kafka itself — the KIP-848 rebalance protocol, share groups (KIP-932), transactions ([Kafka KIPs used by this project](./kafka_kips.md));
 - an optional Flink path that exposes checkpointing, external-side-effect and deployment constraints ([Flink guide](./flink_guides.md));
 - partition-aware scaling, graceful shutdown and the limitations of lag-driven autoscaling ([scale and shutdown](./dist_scale_and_shutdown.md), [horizontal elasticity](./horizontal_elasticity_keda_karpenter.md)).
 

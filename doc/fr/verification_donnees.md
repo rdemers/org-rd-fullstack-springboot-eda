@@ -192,13 +192,14 @@ Ce sandbox est centré sur la base de données : les tables relationnelles `Requ
 **Le processeur** — [`ProcessorSrv`](../../src/main/java/org/rd/fullstack/springbooteda/srv/ProcessorSrv.java) — traite chaque requête dans sa propre transaction JPA et est explicitement **idempotent** : une requête dont le résultat n'est plus `PENDING`/`BACK_ORDER` a déjà été traitée et est ignorée. C'est précisément la propriété qui rend sûre la relivraison at-least-once du gestionnaire d'erreurs Kafka, et qui rendrait sûr l'exécution d'un job de réconciliation basé sur le rejeu.
 
 ```java
-// ProcessorSrv.process(...) — garde d'idempotence
-if ((request.getResult() != Result.PENDING) &&
-    (request.getResult() != Result.BACK_ORDER))
-    return; // déjà traité -> ignorer
+// ProcessorSrv.sanityCheck(...) — garde d'idempotence (état relu en base de données)
+Request requestDB = requestRepository.findById(request.getRequestId()).get();
+if (requestDB.getResult() != Result.PENDING &&
+    requestDB.getResult() != Result.BACK_ORDER)
+    return new SanityResult(false, null); // déjà traité -> ignorer
 ```
 
-Chaque requête transite par les états de résultat **PENDING -> BACK_ORDER / EXECUTED / ERROR**, et chaque chemin qui change l'état mute aussi l'inventaire via [`InventoryRepository`](../../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java) (`creditQTY` / `debitQTY`). Ce couplage est la cible naturelle de conciliation : le nombre de requêtes `CREDIT`/`DEBIT` `EXECUTED` devrait se réconcilier avec le mouvement net d'inventaire qu'elles ont provoqué.
+Chaque requête transite par les états de résultat **PENDING -> BACK_ORDER / EXECUTED / ERROR**, et chaque chemin `EXECUTED` mute aussi l'inventaire et le solde du client — par défaut au moyen de mises à jour en masse de [`InventoryRepository`](../../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java) / [`PersonRepository`](../../src/main/java/org/rd/fullstack/springbooteda/dao/PersonRepository.java) (`creditQTY`/`debitQTY`, `creditAmount`/`debitAmount`), ou au moyen de mises à jour d'entités versionnées lorsque l'option `lock` du pipeline est activée. Ce couplage est la cible naturelle de conciliation : le nombre de requêtes `CREDIT`/`DEBIT` `EXECUTED` devrait se réconcilier avec le mouvement net d'inventaire qu'elles ont provoqué.
 
 **L'agrégation de comptage** — [`RequestRepository.countRequest()`](../../src/main/java/org/rd/fullstack/springbooteda/dao/RequestRepository.java) — est une sonde de **conciliation par comptage** prête à l'emploi. Elle renvoie un `RequestCount` résumant combien de requêtes se trouvent dans chaque état de résultat :
 
@@ -245,11 +246,13 @@ Le `payload` du journal d'un événement `EXECUTED` contient le mouvement qu'il 
 
 Ici, `client.id` est l'identifiant de la personne et `inventory.id` est la clé primaire de l'inventaire. Le lot d'exécution est lu depuis `JrnEvent.batchId` ; il n'est pas dupliqué dans le payload du mouvement. Un rejeu met à jour cette colonne du journal avec le lot de rejeu ; la valeur du journal est donc la source de vérité utilisée par la conciliation.
 
-La conciliation exécute cinq étapes, chacune rapportée sous son propre `Step` :
+Avant les cinq étapes, le service exécute deux vérifications rapides d'invariants sur un instantané des tables métier : tout inventaire à **quantité négative** (rapporté sous `INVENTORY_QTY`) et tout client à **solde négatif** (rapporté sous `CLIENT_BALANCE`) constituent une `ERROR`.
+
+La conciliation exécute ensuite cinq étapes, chacune rapportée sous son propre `Step` :
 
 | Étape | Ce qui est vérifié | Pattern de ce guide |
 | --- | --- | --- |
-| `DLT` | Collecte les identifiants d'événements présents dans chaque Dead Letter Topic, afin que les transactions mises en DLT ne soient pas prises pour des pertes. | Source de vérité vs vues dérivées |
+| `DLT` | Collecte les identifiants d'événements présents dans chaque Dead Letter Topic (tout topic dont le nom se termine par `-dlt`), afin que les transactions mises en DLT ne soient pas prises pour des pertes. Une DLT non vide est elle-même rapportée comme `ERROR`. | Source de vérité vs vues dérivées |
 | `JOURNAL` | Charge le journal et le regroupe par identifiant de lot. | Source de vérité vs vues dérivées |
 | `BATCH_FILE` | Chaque lot a son fichier `.trx` confirmé ; chaque transaction du fichier est dans le journal (ou un DLT) ; chaque événement du journal du lot est dans le fichier (aucun orphelin). | Conciliation par comptage |
 | `CLIENT_BALANCE` | Rejoue les mouvements dans l'ordre de traitement : `BALANCE = BALANCE ± COST`. | Rejeu d'événements, invariants métier |
@@ -274,9 +277,9 @@ Le résultat est une liste plate de constats, `Finding(step, severity, message)`
 
 | Sévérité | Signification | Exemples |
 | --- | --- | --- |
-| `INFO` | Une vérification a été exécutée sans rien trouver d'anormal, ou rapporte un chiffre. | `3 event(s) found in the DLTs.`, `Batch 12: 40 transaction(s), consistent.` |
-| `WARN` | La vérification s'est exécutée de façon dégradée, ou a trouvé quelque chose de suspect mais non corrupteur. | DLT illisible ou délai dépassé ; événement en double dans un fichier de lot. |
-| `ERROR` | Une rupture d'intégrité : les sources se contredisent. | Fichier `.trx` manquant ; événement de journal orphelin ; chaîne brisée ; rejeu aboutissant à une valeur différente de la base. |
+| `INFO` | Une vérification a été exécutée sans rien trouver d'anormal, ou rapporte un chiffre. | `No event found in the DLTs.`, `No inventory record with negative quantity found.` |
+| `WARN` | La vérification s'est exécutée de façon dégradée, ou a trouvé quelque chose de suspect mais non corrupteur. | DLT illisible ou délai dépassé ; événement en double dans un fichier de lot ; plusieurs lots dans le journal. |
+| `ERROR` | Une rupture d'intégrité : les sources se contredisent, ou un invariant est violé. | Événements présents dans une DLT ; quantité ou solde négatif ; fichier `.trx` manquant ; événement de journal orphelin ; chaîne brisée ; rejeu aboutissant à une valeur différente de la base. |
 
 Une exécution est propre lorsqu'elle ne contient aucun `ERROR`. Les anomalies sont le *contenu* du rapport ; le endpoint répond donc HTTP 200 même lorsque des erreurs sont trouvées.
 
@@ -293,7 +296,8 @@ Il s'agit d'un service réservé au sandbox, destiné à enseigner l'idée et no
 
 - **Vérifications de base seulement.** Une vraie conciliation serait bien plus étendue.
 - **Aucun contrôle d'accès au-delà du rôle**, et aucune pagination : tout le journal est chargé en mémoire, ce qui ne passe pas à l'échelle des volumes de production.
-- **La lecture des DLT est bornée** (budget de 30 secondes) et utilise un consommateur jetable qui ne valide pas d'offsets, donc elle ne perturbe pas les groupes de consommateurs en production.
+- **La lecture des DLT est bornée** (budget de 30 secondes) et utilise un consommateur dédié **sans identifiant de groupe** (`assign()` + `seekToBeginning()`), qui ne valide jamais d'offsets, donc elle ne perturbe pas les groupes de consommateurs en production.
+- **Les DLT et le journal sont réinitialisés par une exécution hors rejeu.** `PipelineSrv.publish()` purge `JRN_EVENT` et vide les deux DLT (`AdminClient.deleteRecords`) avant une publication hors rejeu; la conciliation décrit donc toujours la dernière exécution (et ses rejeux).
 - **`JrnEvent.batchId` est la source de vérité du lot.** Un rejeu met à jour cette colonne de journal avec le lot de rejeu ; le payload ne duplique pas l'identifiant de lot. Les contrôles des fichiers de lot utilisent donc le `batchId` courant stocké sur la ligne de journal.
 
 ## Pièges & bonnes pratiques

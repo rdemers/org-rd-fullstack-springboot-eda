@@ -38,6 +38,19 @@ The following software must be installed on your workstation to build and run th
 * [Optional – VS Code Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.volar)
 * [Optional – Docker (for image build)](https://www.docker.com/products/docker-desktop/)
 
+Main versions (see [`pom.xml`](pom.xml)):
+
+| Component | Version |
+| --- | --- |
+| Java | 25 |
+| Spring Boot | 4.2.0 (BOM: Spring for Apache Kafka 4.2, Apache Kafka clients 4.4) |
+| Apache Flink / Kafka connector | 2.2.1 / 5.0.0-2.2 |
+| Hazelcast | 5.7.0 |
+| JasperReports | 7.1.0 |
+| Database | HSQLDB (in-memory, `MVCC`) |
+
+Run `mvn dependency:tree` to confirm the exact versions resolved by the Spring Boot BOM.
+
 ---
 
 ## Kafka Engineering Guide: Stream Processing and EDA Resilience
@@ -54,6 +67,7 @@ This guide compiles best practices for designing, developing, and operating robu
 * [Lifecycle & Operations](./doc/lifecycle_and_operations.md)
 * [Reliability & Delivery Semantics](./doc/reliability_and_delivery_semantics.md)
 * [Classic Approach vs Share Groups](./doc/kafka_classic_share.md)
+* [Kafka KIPs used by this project (KIP-848, KIP-932, transactions, KRaft, ...)](./doc/kafka_kips.md)
 * [Consumer Acknowledgement & Idempotency](./doc/consumer_acknowledgement_and_idempotency.md)
 * [Persistence & Transaction Patterns](./doc/persistence_and_transaction_patterns.md)
 * [Governance & Observability](./doc/governance_and_observability.md)
@@ -181,7 +195,7 @@ docker tag org-rd-fullstack/springboot-eda:amd64 \
  your-username/org-rd-fullstack-springboot-eda:amd64
                                                  # Tag the Docker image for a publication.
 
-docker push username/org-rd-fullstack-springboot-eda:amd64
+docker push your-username/org-rd-fullstack-springboot-eda:amd64
                                                  # Push the Docker image to the repository.
 
 docker run -it -p8080:8080 -p8081:8081 org-rd-fullstack/springboot-eda:your-tag-name   
@@ -190,24 +204,25 @@ docker run -it -p8080:8080 -p8081:8081 org-rd-fullstack/springboot-eda:your-tag-
 # Docker middleware : org-rd-fullstack/eda-middleware
 
 docker buildx build --platform linux/arm64 \
- -f Dockerfile.eda-middleware -t org-rd-fullstack/eda-middleware:arm64
+ -f Dockerfile.eda-middleware -t org-rd-fullstack/eda-middleware:arm64 .
                                                  # Build a ARM64 (MacOS) image and tag the Docker image.
 
-docker tag org-rd-fullstack/eda-middleware:arm64 \ 
+docker tag org-rd-fullstack/eda-middleware:arm64 \
  your-username/org-rd-fullstack-eda-middleware:arm64
                                                  # Tag the Docker image for a publication.
 
-docker push username/org-rd-fullstack-eda-middleware:arm64
+docker push your-username/org-rd-fullstack-eda-middleware:arm64
                                                  # Push the Docker image to the repository.    
 
 docker buildx build --platform linux/amd64 \
- -f Dockerfile.eda-middleware -t org-rd-fullstack/eda-middleware:amd64
+ -f Dockerfile.eda-middleware -t org-rd-fullstack/eda-middleware:amd64 .
+                                                 # Build a AMD64 (Windows) image and tag the Docker image.
 
 docker tag org-rd-fullstack/eda-middleware:amd64 \
  your-username/org-rd-fullstack-eda-middleware:amd64
                                                  # Tag the Docker image for a publication.
 
-docker push username/org-rd-fullstack-eda-middleware:amd64
+docker push your-username/org-rd-fullstack-eda-middleware:amd64
                                                  # Push the Docker image to the repository.
 
 docker run -it --rm --name eda-middleware \
@@ -216,6 +231,9 @@ docker run -it --rm --name eda-middleware \
  -e POSTGRES_PASSWORD=postgres \
  org-rd-fullstack/eda-middleware:your-tag-name
                                                  # Run the Docker image with port mappings.
+                                                 # Port 8081 is the middleware's Flink REST/UI port: it
+                                                 # clashes with the application's Actuator port (8081)
+                                                 # if both run on the same host; remap one of them.
 
 docker system prune -a                           # Remove unused Docker data (use with caution).
 docker image ls                                  # List local Docker images.

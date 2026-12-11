@@ -149,7 +149,8 @@ Ce dépôt est un bac à sable pédagogique qui rend volontairement visible la s
 - publication transactionnelle et idempotente, puis consommation `read_committed` ([sémantiques de livraison et fiabilité](./semantiques_livraison_et_fiabilite.md));
 - accusé de réception manuel, livraison *at-least-once* et traitement idempotent ([accusés de réception et idempotence du consommateur](./reconnaissance_et_idempotence_consommateur.md));
 - verrou distribué Hazelcast pour coordonner les mises à jour de solde d'un client entre les partitions et les pods;
-- nouvelles tentatives limitées et chemin de lettres mortes ([architecture et conception des topics](./architecture_et_conception_des_topics.md));
+- nouvelles tentatives limitées et chemin de lettres mortes ([sémantiques de livraison et fiabilité](./semantiques_livraison_et_fiabilite.md#nouvelles-tentatives-temporisation-et-files-de-lettres-mortes));
+- des choix de protocole qui évoluent avec Kafka lui-même — le protocole de rééquilibrage KIP-848, les share groups (KIP-932), les transactions ([KIP Kafka utilisés par ce projet](./kip_kafka.md));
 - chemin Flink optionnel illustrant les contraintes liées aux points de contrôle, aux effets externes et au déploiement ([guide Flink](./guides_flink.md));
 - mise à l'échelle tenant compte des partitions, arrêt gracieux et limites de l'autoscaling piloté par le retard ([mise à l'échelle et arrêt](./distribution_scale_et_arret.md), [élasticité horizontale](./elasticite_horizontale_eks.md)).
 

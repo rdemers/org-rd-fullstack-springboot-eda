@@ -152,8 +152,6 @@ sequenceDiagram
 
 The `preStop` `sleep` is deliberate: on a rolling update or scale-down there is a brief window between a pod being dropped from the Endpoints and the iptables/IPVS rules being updated on every node. A short sleep lets that network propagation finish before `SIGTERM`, avoiding requests routed to a draining pod.
 
-> Note: `Signal.md` in the source set, despite its name, is about JavaScript/TypeScript async cancellation (`AbortController`, reentrancy guards) on the Nuxt side — it is not OS-signal handling and is out of scope for this guide.
-
 ## Stopping a Kafka consumer cleanly
 
 A consumer poll loop will not respond to a thread `interrupt()` — `poll()` ignores it. Kafka's intended mechanism for breaking out of a blocking `poll()` is `consumer.wakeup()`, which raises a `WakeupException` on the polling thread (and is thread-safe, so it can be called from another thread such as a shutdown event). Spring Kafka's listener containers manage this for you: when the context closes, containers stop, wake their consumers, finish the current batch, and close.
@@ -193,7 +191,9 @@ Useful Spring Kafka events around the consumer lifecycle:
 
 ## Consumer-group rebalances
 
-A **consumer group** shares a `group.id`; the group's partitions are distributed across its members. Group membership is tracked broker-side by the **Group Coordinator**; the actual partition→consumer assignment is computed client-side by an elected group **leader**. Key invariant: **within a group, a partition is consumed by exactly one member at a time.** More members than partitions means the surplus members are idle.
+> **Two rebalance protocols coexist.** Since Apache Kafka 4.0 a consumer group can run either the **classic** protocol (the historical `JoinGroup`/`SyncGroup` protocol described first below) or the **consumer** protocol of [KIP-848](./kafka_kips.md#kip-848--next-generation-consumer-rebalance-protocol), selected on the client by `group.protocol`. **This project sets `group.protocol=consumer`** for every consumer it builds (see [`ConfigProvider`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/ConfigProvider.java)). The classic material is kept because it is still the client default in Kafka 4.x, it explains most existing literature, and it is what the Flink Kafka source and older clients rely on. The [KIP-848 subsection](#the-kip-848-consumer-protocol-used-by-this-project) explains what changes.
+
+A **consumer group** shares a `group.id`; the group's partitions are distributed across its members. Group membership is tracked broker-side by the **Group Coordinator**; with the classic protocol the actual partition→consumer assignment is computed client-side by an elected group **leader** (with KIP-848 the coordinator computes it). Key invariant: **within a group, a partition is consumed by exactly one member at a time.** More members than partitions means the surplus members are idle.
 
 A **rebalance** reassigns partitions across the group. It is triggered when:
 
@@ -202,7 +202,7 @@ A **rebalance** reassigns partitions across the group. It is triggered when:
 - the coordinator believes a consumer failed (missed heartbeat or missed `poll()`),
 - resources otherwise change (e.g. a pattern subscription matches a newly created topic).
 
-Two timeouts decide whether a consumer is considered healthy:
+Two timeouts decide whether a consumer is considered healthy (classic protocol client settings; with KIP-848 the first two become broker-side group settings, see below):
 
 | Config | Meaning | Default (Kafka ≥ 3.0) |
 | --- | --- | --- |
@@ -216,7 +216,7 @@ A subtle trap: if several consumers with **mutually exclusive topics share one `
 
 ### Rebalance strategies
 
-**Eager rebalance (default).** All consumers stop processing while partitions are reassigned. The group stabilises at a "synchronisation barrier", a leader computes assignments, and processing resumes. Simple, but the pause grows with group size.
+**Eager rebalance (classic protocol default behaviour).** All consumers stop processing while partitions are reassigned. The group stabilises at a "synchronisation barrier", a leader computes assignments, and processing resumes. Simple, but the pause grows with group size.
 
 ```mermaid
 sequenceDiagram
@@ -236,6 +236,25 @@ sequenceDiagram
 
 **Incremental / cooperative rebalance.** Configured with the `CooperativeStickyAssignor` (`partition.assignment.strategy`). Existing consumers keep processing during the rebalance; only the *specific* partitions that must move are revoked, over two protocol rounds. Higher total latency (two rounds) but far smaller impact — partitions that don't move are never interrupted.
 
+### The KIP-848 consumer protocol (used by this project)
+
+With `group.protocol=consumer`, the rebalance is **incremental and coordinated by the broker**:
+
+- There is no group leader and no `JoinGroup`/`SyncGroup` barrier. Each member sends a `ConsumerGroupHeartbeat` carrying its subscription; the **group coordinator computes the target assignment** with a server-side assignor (`uniform` by default, or `range`) and reconciles each member independently.
+- A partition is revoked from its previous owner before it is assigned to a new one, and members that are not affected **keep processing**: there is no stop-the-world pause.
+- Session and heartbeat timing are **broker/group configurations** (`group.consumer.session.timeout.ms`, `group.consumer.heartbeat.interval.ms`), no longer client settings.
+- The client settings `partition.assignment.strategy`, `session.timeout.ms` and `heartbeat.interval.ms` (and `KafkaConsumer.enforceRebalance()`) **are rejected** with a `ConfigException` when `group.protocol=consumer`. Use `group.remote.assignor` to request a specific server-side assignor.
+- `max.poll.interval.ms` still applies on the client: a processing thread that stops polling is still evicted.
+- Static membership (`group.instance.id`) is still supported.
+
+| Aspect | Classic protocol | KIP-848 consumer protocol |
+| --- | --- | --- |
+| Assignment computed by | Client group leader | Broker group coordinator |
+| Synchronisation barrier | Yes (eager) or two rounds (cooperative) | None, per-member reconciliation |
+| Session/heartbeat | Client configs | Broker/group configs |
+| Assignor selection | `partition.assignment.strategy` | `group.remote.assignor` (server-side) |
+| Client default in Kafka 4.x | Yes | Opt-in (`group.protocol=consumer`) |
+
 ### Rebalance risks
 
 - **Duplicate messages.** A consumer evicted for exceeding a timeout may still finish processing its batch, but its offset commit is rejected (the rebalance bumps the generation id). A new owner then reprocesses the same records. Consumers must be idempotent.
@@ -243,15 +262,18 @@ sequenceDiagram
 
 ## Mitigating rebalances
 
-- **Cooperative sticky assignor** — keep unaffected partitions live during a rebalance.
+- **KIP-848 consumer protocol** (`group.protocol=consumer`, Kafka ≥ 4.0 brokers and clients) — incremental, broker-coordinated rebalances; this is what the project uses. The remaining items apply to both protocols unless noted.
+- **Cooperative sticky assignor** (classic protocol only) — keep unaffected partitions live during a rebalance.
 - **Static group membership** — set a stable `group.instance.id` per consumer. The coordinator maps it to the internal `member.id`; a static member that disappears is **not** removed until `session.timeout.ms` elapses, and a restart with the same id is recognised as the *same* member, so **no rebalance** is triggered and its partitions are handed back. Tie `group.instance.id` to the pod identity (e.g. the StatefulSet ordinal) so a pod restart avoids a costly rebalance. This is especially valuable when the consumer holds in-memory state (e.g. stateful retry counts) that a rebalance would otherwise lose.
   - Trade-off: with a static member down, its partitions sit unconsumed until `session.timeout.ms` expires. Too long → failed consumers strand partitions; too short → restarts can't rejoin in time and a rebalance fires anyway.
 - **Right-size `max.poll.interval.ms` and `max.poll.records`** — bound the batch so processing always finishes within the interval. Too low → premature eviction and duplicates; too high → slow detection of genuinely dead consumers.
-- **Tune heartbeat/session** — frequent heartbeats with `heartbeat.interval.ms ≤ session.timeout.ms / 3` survive transient network blips.
+- **Tune heartbeat/session** (client side with the classic protocol; broker side `group.consumer.*` with KIP-848) — frequent heartbeats with `heartbeat.interval.ms ≤ session.timeout.ms / 3` survive transient network blips.
 - **Separate consumer groups** for consumers on unrelated topics.
 
 ```yaml
-# Illustrative consumer tuning for a restart-heavy environment
+# Illustrative consumer tuning for a restart-heavy environment — CLASSIC protocol only.
+# Do NOT combine these assignor/session/heartbeat settings with group.protocol=consumer:
+# the client rejects them with a ConfigException (see the KIP-848 version below).
 spring:
   kafka:
     consumer:
@@ -266,6 +288,26 @@ spring:
     listener:
       ack-mode: MANUAL_IMMEDIATE
 ```
+
+```yaml
+# Same intent with the KIP-848 consumer protocol (what this project uses).
+spring:
+  kafka:
+    consumer:
+      enable-auto-commit: false
+      properties:
+        group.protocol: consumer
+        group.remote.assignor: uniform        # optional, server-side assignor
+        group.instance.id: ${POD_NAME}        # static membership is still supported
+        max.poll.records: 50
+        max.poll.interval.ms: 300000
+    listener:
+      ack-mode: MANUAL_IMMEDIATE
+# Broker/group side (not client): group.consumer.session.timeout.ms,
+# group.consumer.heartbeat.interval.ms
+```
+
+> In this project the Spring Boot `spring.kafka.consumer.*` / `spring.kafka.producer.*` / `spring.kafka.listener.*` properties are **not** the effective configuration: [`config/KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) declares its own `consumerFactory`, `shareConsumerFactory` and `kafkaListenerContainerFactory` beans built from `KafkaSandbox`/`ConfigProvider`, so Spring Boot's Kafka auto-configuration backs off. The YAML above is a generic illustration.
 
 ## Pausing, resuming and controlling listeners at runtime
 
@@ -390,12 +432,12 @@ Useful operational metrics (Actuator/Prometheus): `kafka_consumer_records_lag_ma
 ## How this project applies it
 
 - **Graceful JVM/Spring shutdown** is configured in [`application.yml`](../src/main/resources/application.yml): `server.shutdown: graceful`, `spring.lifecycle.timeout-per-shutdown-phase: 45s`, and `spring.main.cloud-platform: kubernetes` (which makes Spring activate the liveness/readiness availability states). Actuator exposes `info,health,prometheus`.
-- **At-least-once, no-loss consumption** lives in [`PipelineSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java): the `@KafkaListener(... groupId = KafkaConstants.CST_TOPIC_GROUP)` `listen(...)` method processes the record via a transactional processor and calls `ack.acknowledge()` **only after** success. A stop or crash before that point replays the record. The `@PostConstruct registerDltRetryListener()` hook attaches a `RetryListener` to the shared `DefaultErrorHandler`, so a record that exhausts its bounded retries is routed to the DLT and counted exactly once.
-- **Manual-immediate acknowledgment and bounded polling** are set in [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java): the `kafkaListenerContainerFactory` uses `AckMode.MANUAL_IMMEDIATE`, `enable.auto.commit=false`, `isolation.level=read_committed`, and `max.poll.records=10` (`KafkaConstants.CST_MAX_POLL_RECORDS`) so that even with the optional 500 ms per-record latency a batch cannot blow past `max.poll.interval.ms` and force a rebalance. Container concurrency defaults to 3 (`CST_NBR_CONCURRENCY`).
-- **Ordered, drain-aware resource teardown** is implemented in [`KafkaSandbox.stop()`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java): monitors are stopped, then listener containers are `stop()`-ped and given time to drain in-flight error handlers (`Thread.sleep(CST_POLL_DURATION)`) before being `destroy()`-ed, then templates and producers are `flush()`-ed and closed, then the AdminClient and broker are torn down. `KafkaSandbox` implements `AutoCloseable`, and creation paths guard against leaking a producer/container if the sandbox is stopped concurrently. Its `seekConsumerGroupOffsets(...)` deliberately uses `assign()` (not `subscribe()`) for admin offset management so it does **not** join the group or trigger a rebalance.
-- **A shutdown-state sentinel**, [`SmartLifecycleSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/SmartLifecycleSrv.java), implements `SmartLifecycle` with an `AtomicBoolean` running flag (it does not override `getPhase()`, so it sits at the default phase 0). It is a state holder, not an ordering controller: its `isRunning()` flips to `false` as the context starts closing, and [`PipelineSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) reads it in `listen()` (and in the DLT recovery callback) to stop processing and skip acking during shutdown, so the in-flight record is redelivered after restart.
-- **Readiness/liveness control** is exposed by [`HealthController`](../src/main/java/org/rd/fullstack/springbooteda/controller/HealthController.java): `POST /api/liveness_state_{up,down}` and `POST /api/readiness_state_{up,down}` publish `AvailabilityChangeEvent`s (`LivenessState.BROKEN/CORRECT`, `ReadinessState.REFUSING_TRAFFIC/ACCEPTING_TRAFFIC`). Flipping readiness down is how a node signals "draining" so EKS stops routing to it. The same controller serves `/api/kafkaDashboardData`, which surfaces consumer-group **lag** computed in `KafkaSandbox.getDashboardData()` (via `GroupLagSummary`) — the input an operator or a KEDA scaler would watch.
-- **Runtime listener control surface.** The REST entry point [`PipelineController`](../src/main/java/org/rd/fullstack/springbooteda/controller/PipelineController.java) currently exposes `start`/`reset`/`getState`/`setState` for the pipeline; there is no `pause`/`resume` endpoint yet. To add runtime pause/resume, inject a `KafkaListenerEndpointRegistry` and drive the container behind the listener `id` as shown in [Pausing, resuming and controlling listeners](#pausing-resuming-and-controlling-listeners-at-runtime).
+- **At-least-once, no-loss consumption** lives in [`KafkaPipelineListener`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java): the `@KafkaListener(id = KafkaConstants.CST_LISTENER_PROCESSOR, topics = Constants.CST_TOPIC_KAFKA_REQ, groupId = Constants.CST_TOPIC_GROUP)` `listen(...)` method hands the record to `PipelineSrv.handle(...)` (Hazelcast per-client lock + transactional `ProcessorSrv`) and calls `ack.acknowledge()` **only after** success. A crash before that point replays the record. The `@PostConstruct registerDltRetryListener()` hook attaches a `RetryListener` to the shared `DefaultErrorHandler`, so a record of `APP-Kafka-Requests` that exhausts its bounded retries is routed to the DLT and counted exactly once.
+- **Manual-immediate acknowledgment and bounded polling** are set in [`KafkaConfig`](../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) and [`ConfigProvider`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/ConfigProvider.java): the `kafkaListenerContainerFactory` uses `AckMode.MANUAL_IMMEDIATE`, and the consumer properties are `enable.auto.commit=false`, `isolation.level=read_committed`, `auto.offset.reset=earliest`, `max.poll.records=10` (`KafkaConstants.CST_MAX_POLL_RECORDS`) and `group.protocol=consumer` (KIP-848). With the optional artificial latency (≈250 ms per record, applied inside the processor transaction) a 10-record batch stays far below `max.poll.interval.ms`. Container concurrency is `org.rd.fullstack.springbooteda.kafka.sandbox.concurrency` (**8** in `application.yml`; builder fallback `CST_NBR_CONCURRENCY_DEFAULT` = 3).
+- **Ordered, drain-aware resource teardown** is implemented in [`KafkaSandbox.stop()`](../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java): lag monitors are closed, then classic and share listener containers are `stop()`-ped and, if still running, given `CST_POLL_DURATION` (500 ms) to drain before being `destroy()`-ed, then cached consumers are woken up and closed, then templates (and their producer factories) and producers are `flush()`-ed and closed, and finally the broker lifecycle is stopped (AdminClient closed, embedded broker destroyed). `KafkaSandbox` implements `AutoCloseable`. Its `seekConsumerGroupOffsets(...)` uses the **AdminClient** (`listOffsets` + `alterConsumerGroupOffsets`, each offset clamped to `[0, log-end-offset]`), so it never joins the group; Kafka requires the group to have no active member for this operation.
+- **A shutdown-state sentinel**, [`SmartLifecycleSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/SmartLifecycleSrv.java), implements `SmartLifecycle` with an `AtomicBoolean` running flag (it does not override `getPhase()`, so it sits at the default phase). It is a state holder, not an ordering controller: its `isRunning()` flips to `false` as the context starts closing, and [`KafkaPipelineListener`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) reads it in `listen()` and in the DLT recovery callback. During shutdown, `listen()` does not process the record and calls `ack.nack(Duration.ofMillis(500))`: the container re-seeks the partition so the record is redelivered (to this consumer if it is still running, otherwise to the next owner after the rebalance or restart). DLT recoveries during shutdown are not counted as pipeline errors.
+- **Readiness/liveness control** is exposed by [`HealthController`](../src/main/java/org/rd/fullstack/springbooteda/controller/HealthController.java): `POST /api/liveness_state_{up,down}` and `POST /api/readiness_state_{up,down}` publish `AvailabilityChangeEvent`s (`LivenessState.BROKEN/CORRECT`, `ReadinessState.REFUSING_TRAFFIC/ACCEPTING_TRAFFIC`). Flipping readiness down is how a node signals "draining" so EKS stops routing to it. The same controller serves `GET /api/kafkaDashboardData`, which surfaces consumer-group **lag** computed in `KafkaSandbox.getDashboardData()` (via `GroupLagSummary`, consumer and classic groups only — share groups are not included) — the input an operator or a KEDA scaler would watch.
+- **Runtime listener control surface.** [`PipelineController`](../src/main/java/org/rd/fullstack/springbooteda/controller/PipelineController.java) exposes `POST /api/pipeline/start`, `POST /api/pipeline/reset`, `GET|PUT /api/pipeline/context`, `GET /api/pipeline/stats` and **`PUT /api/pipeline/pause/{value}`**. The pause endpoint calls `PipelineSrv.setPause(...)`, which stores the flag in the Hazelcast context and publishes a `KafkaListenerPauseEvent`; [`KafkaPipelineListener`](../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) then looks the container up by id (`request-business-processor-v1`) in the `KafkaListenerEndpointRegistry` and calls `pause()`/`resume()` — exactly the pattern of [Pausing, resuming and controlling listeners](#pausing-resuming-and-controlling-listeners-at-runtime). When the `flink` option is on, a `FlinkPauseEvent` is also published and [`FlinkSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/FlinkSrv.java) performs a stop-with-savepoint (pause) or restarts the job from that savepoint (resume).
 
 ## Pitfalls & best practices
 
@@ -409,4 +451,4 @@ Useful operational metrics (Actuator/Prometheus): `kafka_consumer_records_lag_ma
 - **Don't over-couple readiness to shared dependencies**, or one DB blip drops every replica from rotation simultaneously.
 - **`pause()` to investigate, `stop()` to leave the group.** `pause()` keeps heartbeating (no rebalance); `stop()` triggers one.
 - **Scale on lag, not CPU**, and keep replicas ≤ partitions; pair autoscaling with cooperative/static membership and a cooldown to avoid rebalance storms.
-- **Prefer cooperative sticky + static membership** for restart-heavy deployments to cut rebalance count and impact.
+- **Prefer the KIP-848 consumer protocol** (`group.protocol=consumer`) on Kafka ≥ 4.0, plus static membership for restart-heavy deployments; on the classic protocol, use cooperative sticky + static membership. Never mix classic-only settings (`partition.assignment.strategy`, `session.timeout.ms`, `heartbeat.interval.ms`) with `group.protocol=consumer`.

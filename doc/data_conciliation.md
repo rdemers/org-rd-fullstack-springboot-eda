@@ -192,13 +192,14 @@ This sandbox is database-centric: the relational `Request`, `Person` and `Invent
 **The processor** — [`ProcessorSrv`](../src/main/java/org/rd/fullstack/springbooteda/srv/ProcessorSrv.java) — processes each request in its own JPA transaction and is explicitly **idempotent**: a request whose result is no longer `PENDING`/`BACK_ORDER` has already been handled and is skipped. This is precisely the property that makes the at-least-once redelivery of the Kafka error handler safe, and that would make a replay-based reconciliation job safe to run.
 
 ```java
-// ProcessorSrv.process(...) — idempotency guard
-if ((request.getResult() != Result.PENDING) &&
-    (request.getResult() != Result.BACK_ORDER))
-    return; // already processed -> skip
+// ProcessorSrv.sanityCheck(...) — idempotency guard (state re-read from the database)
+Request requestDB = requestRepository.findById(request.getRequestId()).get();
+if (requestDB.getResult() != Result.PENDING &&
+    requestDB.getResult() != Result.BACK_ORDER)
+    return new SanityResult(false, null); // already processed -> skip
 ```
 
-Each request transitions through the result states **PENDING -> BACK_ORDER / EXECUTED / ERROR**, and every state-changing path also mutates inventory through [`InventoryRepository`](../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java) (`creditQTY` / `debitQTY`). That coupling is the natural conciliation target: the number of `EXECUTED` `CREDIT`/`DEBIT` requests should reconcile with the net inventory movement they caused.
+Each request transitions through the result states **PENDING -> BACK_ORDER / EXECUTED / ERROR**, and every `EXECUTED` path also mutates inventory and the client balance — through [`InventoryRepository`](../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java) / [`PersonRepository`](../src/main/java/org/rd/fullstack/springbooteda/dao/PersonRepository.java) bulk updates (`creditQTY`/`debitQTY`, `creditAmount`/`debitAmount`) by default, or through versioned entity updates when the pipeline's `lock` option is on. That coupling is the natural conciliation target: the number of `EXECUTED` `CREDIT`/`DEBIT` requests should reconcile with the net inventory movement they caused.
 
 **The count aggregation** — [`RequestRepository.countRequest()`](../src/main/java/org/rd/fullstack/springbooteda/dao/RequestRepository.java) — is a ready-made **count conciliation** probe. It returns a `RequestCount` summarising how many requests sit in each result state:
 
@@ -245,11 +246,13 @@ The journal `payload` of an `EXECUTED` event holds the movement it caused, as a 
 
 Here, `client.id` is the person id and `inventory.id` is the inventory primary key. The execution batch is read from `JrnEvent.batchId`; it is not duplicated in the movement payload. A replay updates that journal column to the replay batch, so the journal value is the source of truth used by conciliation.
 
-The conciliation runs five steps, each reported under its own `Step`:
+Before the five steps, the service runs two quick invariant checks on a snapshot of the business tables: any inventory with a **negative quantity** (reported under `INVENTORY_QTY`) and any client with a **negative balance** (reported under `CLIENT_BALANCE`) is an `ERROR`.
+
+The conciliation then runs five steps, each reported under its own `Step`:
 
 | Step | What is verified | Pattern from this guide |
 | --- | --- | --- |
-| `DLT` | Collects the event ids sitting in every Dead Letter Topic, so dead-lettered transactions are not mistaken for lost ones. | Source of truth vs derived views |
+| `DLT` | Collects the event ids sitting in every Dead Letter Topic (every topic whose name ends with `-dlt`), so dead-lettered transactions are not mistaken for lost ones. A non-empty DLT is itself reported as an `ERROR`. | Source of truth vs derived views |
 | `JOURNAL` | Loads the journal and groups it by batch id. | Source of truth vs derived views |
 | `BATCH_FILE` | Each batch has its confirmed `.trx` file; every transaction of the file is in the journal (or a DLT); every journal event of the batch is in the file (no orphan). | Count conciliation |
 | `CLIENT_BALANCE` | Replays the movements in processing order: `BALANCE = BALANCE ± COST`. | Event replay, business invariants |
@@ -274,9 +277,9 @@ The outcome is a flat list of findings, `Finding(step, severity, message)`:
 
 | Severity | Meaning | Examples |
 | --- | --- | --- |
-| `INFO` | A check ran and found nothing wrong, or reports a figure. | `3 event(s) found in the DLTs.`, `Batch 12: 40 transaction(s), consistent.` |
-| `WARN` | The check ran in a degraded way, or found something suspicious but not corrupting. | DLT unreadable or timed out; duplicate event in a batch file. |
-| `ERROR` | An integrity break: sources disagree. | Missing `.trx` file; orphan journal event; broken chain; replay ends at a value different from the database. |
+| `INFO` | A check ran and found nothing wrong, or reports a figure. | `No event found in the DLTs.`, `No inventory record with negative quantity found.` |
+| `WARN` | The check ran in a degraded way, or found something suspicious but not corrupting. | DLT unreadable or timed out; duplicate event in a batch file; several batches in the journal. |
+| `ERROR` | An integrity break: sources disagree, or an invariant is violated. | Events present in a DLT; negative quantity or balance; missing `.trx` file; orphan journal event; broken chain; replay ends at a value different from the database. |
 
 A run is clean when it contains no `ERROR`. Anomalies are the *content* of the report, so the endpoint answers HTTP 200 even when errors are found.
 
@@ -293,7 +296,8 @@ This is a sandbox-only service, meant to teach the idea rather than to be used i
 
 - **Basic checks only.** A real conciliation would be far more extensive.
 - **No access control beyond the role**, and no pagination: the whole journal is loaded in memory, so it does not scale to production volumes.
-- **DLT reading is bounded** (30-second budget) and uses a throw-away consumer that does not commit offsets, so it does not disturb live consumer groups.
+- **DLT reading is bounded** (30-second budget) and uses a dedicated consumer **without a group id** (`assign()` + `seekToBeginning()`), which never commits offsets, so it does not disturb live consumer groups.
+- **DLTs and journal are reset by a non-replay run.** `PipelineSrv.publish()` purges `JRN_EVENT` and flushes both DLTs (`AdminClient.deleteRecords`) before a non-replay publication, so the conciliation always describes the latest run (and its replays).
 - **`JrnEvent.batchId` is the batch source of truth.** A replay updates that journal column to the replay batch; the payload does not duplicate the batch id. Batch-file checks therefore use the current batch id stored on the journal row.
 
 ## Pitfalls & best practices

@@ -369,11 +369,12 @@ The race's *visibility* depends on the engine's concurrency family, not just on 
 | Engine / mode | Behaviour on two concurrent same-row updates | Symptom |
 |---|---|---|
 | HSQLDB `LOCKS` (default, table-level 2PL) | Writer locks the whole table; the other reader blocks until commit, then reads fresh | Race **masked** — second check sees the new value, `BACK_ORDER` |
-| **HSQLDB `MVLOCKS` (this project)** | MVCC reads never block, so the stock check runs on a stale snapshot; the row write-lock is held only for the brief instant of the relative `UPDATE` and never spans the check-then-act window (and with `lock_timeout=0` writes do not wait) | **Silent oversell** — `qty` goes negative |
-| HSQLDB / H2 `MVCC` | Second writer detects a write conflict | Serialization failure (`40001` / `90131`) → retry, **not** a silent negative |
+| HSQLDB `MVLOCKS` | MVCC reads, but writers take table-level locks | Depends on lock timing; not used by this project |
+| **HSQLDB `MVCC` (this project)** | Reads never block, so the stock check runs on a stale snapshot; the blind relative `UPDATE` (`SET QTY = QTY - :qty`) is applied without raising any conflict (verified empirically, see the comment in `schema.sql`) | **Silent oversell** — `qty` goes negative |
+| HSQLDB `MVCC` + entity update with `@Version` (`lock` option) | The second commit finds a changed `VERSION` | `ObjectOptimisticLockingFailureException` → rollback → retry by the error handler (re-check sees fresh stock) or DLT |
 | PostgreSQL / MySQL InnoDB `READ_COMMITTED` | Second `UPDATE` blocks, then re-applies the relative decrement on the fresh value | **Silent oversell** — `qty` goes negative |
 
-This is the key point: the project **deliberately forces `MVLOCKS`** (see [`application.yml`](../src/main/resources/application.yml) and `schema.sql`) precisely so the race is *not* masked. HSQLDB's *default* `LOCKS` mode would have hidden the bug — table-level locking serialises writers and *accidentally* makes the check-then-act atomic — but under `MVLOCKS` the non-blocking reads surface the same **silent oversell** you would see on PostgreSQL `READ_COMMITTED`: in the un-keyed run, `Banana` settles at `-10` (see the [example reports](./reports.md)). The race is a lost update that commits cleanly — there is no serialization error, no retry, and no DLT routing.
+This is the key point: the project **deliberately forces `MVCC`** (`hsqldb.tx=mvcc;hsqldb.lock_timeout=0` in [`application.yml`](../src/main/resources/application.yml), and `SET DATABASE TRANSACTION CONTROL MVCC` at the top of [`schema.sql`](../src/main/resources/schema.sql), because a file database keeps the mode it was created with) precisely so the race is *not* masked. HSQLDB's *default* `LOCKS` mode would have hidden the bug — table-level locking serialises writers and *accidentally* makes the check-then-act atomic — but under `MVCC` the non-blocking reads and conflict-free relative updates surface the same **silent oversell** you would see on PostgreSQL `READ_COMMITTED`: in the un-keyed run, `Banana` settles at `-10` (see the [example reports](./reports.md)). The race is a lost update that commits cleanly — there is no serialization error, no retry, and no DLT routing.
 
 ## Spring transaction management
 
@@ -418,21 +419,22 @@ This sandbox is **didactic** and does not implement the outbox by default, but t
 ### Structured to support the outbox
 
 - **Entity model**: the `REQUEST` table can be extended with `published_to_kafka` (mark the event as sent) and `published_at` columns.
-- **Transactional writes**: `PipelineSrv.publish()` and `ProcessorSrv.process()` are both `@Transactional`, guaranteeing that business updates and event markers commit together.
-- **Distributed locking**: the code already uses Hazelcast for inventory locks; it could be extended to a relay lock.
-- **Event traceability**: Kafka headers (`replay-id`, topic, offset) are recorded in `REQUEST` for correlation.
+- **Transactional writes**: `ProcessorSrv.process()` is `@Transactional`, so the business updates (`INVENTORY`, `PERSON`, `REQUEST`) and the journal row (`JRN_EVENT`) commit together. `PipelineSrv.publish()` is **not** a JPA transaction: it purges the journal (non-replay run), then publishes in a single **Kafka** transaction (`executeInTransaction`). It is therefore the natural place to introduce an outbox write.
+- **Distributed locking**: the code already uses a Hazelcast per-**client** lock (`MAP-CLIENT-LOCKS`, keyed on `personId`, acquired in `PipelineSrv.handle()` around the processor transaction); the same mechanism could serve as a relay lock.
+- **Event traceability**: the event envelope (`EventHeader`: `eventId`, `batchId`, `replayId`; `EventFooter`: SHA-1 signature of the payload) travels in the JSON message body, and `eventId`/`batchId` are recorded in `JRN_EVENT` together with the executed movement (`PAYLOAD`) for correlation and conciliation. `REQUEST` itself carries no Kafka metadata.
 
 ### Idempotent processing
 
-`ProcessorSrv.process(...)` is annotated `@Transactional(propagation = REQUIRED, isolation = READ_COMMITTED)` and begins with an idempotency guard:
+`ProcessorSrv.process(...)` is annotated `@Transactional(propagation = REQUIRED, isolation = READ_COMMITTED)` and begins with an idempotency guard in `sanityCheck(...)`, which re-reads the request from the database (not from the message):
 
 ```java
-if ((request.getResult() != Result.PENDING) &&
-    (request.getResult() != Result.BACK_ORDER))
-    return; // already handled → skip
+Request requestDB = requestRepository.findById(request.getRequestId()).get();
+if (requestDB.getResult() != Result.PENDING &&
+    requestDB.getResult() != Result.BACK_ORDER)
+    return new SanityResult(false, null); // already handled → skip
 ```
 
-Because the request's `result` is flipped to `EXECUTED`/`BACK_ORDER`/`ERROR` and persisted in the same transaction, an at-least-once redelivery (retry or rebalance) re-reads a non-`PENDING` request and is safely skipped. The request row itself acts as the processed-message marker — a lightweight idempotent-consumer variant without a separate dedup table. To keep the proxy effective, the logic lives in its own bean so `@Transactional` is honoured.
+A second, message-level guard uses the `JRN_EVENT` journal keyed on `(CONSUMER_ID, EVENT_ID)` — see [Consumer acknowledgement and idempotency](./consumer_acknowledgement_and_idempotency.md#how-this-project-applies-it). Because the request's `result` is flipped to `EXECUTED`/`BACK_ORDER`/`ERROR` and persisted in the same transaction, an at-least-once redelivery (retry or rebalance) re-reads a non-`PENDING` request and is safely skipped. The request row itself acts as the processed-message marker — a lightweight idempotent-consumer variant without a separate dedup table. To keep the proxy effective, the logic lives in its own bean so `@Transactional` is honoured.
 
 ### The documented inventory race
 
@@ -447,7 +449,7 @@ if (inventory.getQty() < request.getQty()) {  // 2) application check
 inventoryRepository.creditQTY(request.getQty(), inventory.getInventoryId());           // 3) relative decrement
 ```
 
-`findByProductId` takes **no lock**, [`Inventory`](../src/main/java/org/rd/fullstack/springbooteda/dto/Inventory.java) has **no `@Version`**, and the isolation is `READ_COMMITTED`. The relative decrements live in [`InventoryRepository`](../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java):
+`findByProductId` takes **no lock** and the isolation is `READ_COMMITTED`. [`Inventory`](../src/main/java/org/rd/fullstack/springbooteda/dto/Inventory.java) (like every entity) does carry a `@Version` column, but the default path (`lock` option **off**) bypasses it: the decrement is a JPQL bulk `UPDATE` that neither checks nor increments `VERSION`. The relative decrements live in [`InventoryRepository`](../src/main/java/org/rd/fullstack/springbooteda/dao/InventoryRepository.java):
 
 ```java
 @Modifying @Query("UPDATE Inventory inv SET inv.qty = (inv.qty - :qty) WHERE inv.inventoryId = :id")
@@ -457,7 +459,7 @@ int creditQTY(@Param("qty") Long qty, @Param("id") Long id);   // CREDIT: subtra
 int debitQTY(@Param("qty") Long qty, @Param("id") Long id);    // DEBIT: add
 ```
 
-Nothing in the code prevents two concurrent `CREDIT`s for the same product from both passing the check and overselling. Under the project's forced `MVLOCKS` the race is **not** masked: the un-keyed run oversells silently — `Banana` settles at `-10` in the [example reports](./reports.md). Only HSQLDB's *default* `LOCKS` mode would have hidden it (table-level write serialization makes the check-then-act accidentally atomic), which is exactly why the sandbox forces `MVLOCKS` instead; on PostgreSQL `READ_COMMITTED` it oversells silently for the same reason.
+With the `lock` option off, nothing in the code prevents two concurrent `CREDIT`s for the same product from both passing the check and overselling. Under the project's forced `MVCC` the race is **not** masked: the un-keyed run oversells silently — `Banana` settles at `-10` in the [example reports](./reports.md). Only HSQLDB's *default* `LOCKS` mode would have hidden it (table-level write serialization makes the check-then-act accidentally atomic), which is exactly why the sandbox forces `MVCC` instead; on PostgreSQL `READ_COMMITTED` it oversells silently for the same reason.
 
 ### Mitigations (in order of preference)
 
@@ -471,7 +473,7 @@ Nothing in the code prevents two concurrent `CREDIT`s for the same product from 
    // tryCredit(...) == 0  → insufficient stock → BACK_ORDER
    ```
 3. **Pessimistic lock** — `@Lock(LockModeType.PESSIMISTIC_WRITE)` on `findByProductId` (`SELECT ... FOR UPDATE`).
-4. **Optimistic lock** — add `@Version` to `Inventory` and retry on `OptimisticLockException`.
+4. **Optimistic lock** — already available through the pipeline's **`lock` option**: when it is on, `ProcessorSrv` updates the managed `Inventory`/`Person` entities (`setQty(...)`, `save(...)`) instead of the JPQL bulk update, so Hibernate issues `UPDATE ... WHERE VERSION = ?` and a concurrent change fails the transaction with `ObjectOptimisticLockingFailureException`. The `DefaultErrorHandler` retry (1 retry, 250 ms) re-runs the check on fresh data; if the conflict persists the record goes to the DLT. `InventoryRepository` also keeps the unused alternatives `creditQTYOptimistic`/`debitQTYOptimistic` (explicit version predicate) and `creditQTYValidate`/`debitQTYValidate` (compare-and-set on `QTY`).
 5. **DB safety net** — a `CHECK (qty >= 0)` constraint so the faulty update fails and the message goes to the DLT.
 
 ### Multi-step controller writes
@@ -493,7 +495,7 @@ To add a true outbox:
 - ✅ **Make consumers idempotent** — even with the outbox, relays can fail and redeliver events.
 - ✅ **For CDC (Debezium)** — prefer Postgres Logical Decoding when possible (better latency and less production impact).
 - ✅ **For the outbox** — regularly purge published records to keep the table a reasonable size.
-- **Don't rely on the database to mask races.** HSQLDB's *default* `LOCKS` mode would make this code "accidentally correct", but the sandbox forces `MVLOCKS` precisely to expose the bug — and on PostgreSQL `READ_COMMITTED` it oversells too. Make the code safe independently of the engine (atomic conditional update is the cleanest).
+- **Don't rely on the database to mask races.** HSQLDB's *default* `LOCKS` mode would make this code "accidentally correct", but the sandbox forces `MVCC` precisely to expose the bug — and on PostgreSQL `READ_COMMITTED` it oversells too. Make the code safe independently of the engine (atomic conditional update is the cleanest).
 - **`READ_COMMITTED` does not prevent lost updates.** Use a lock, a version, or an atomic guarded update — not a higher isolation level as a reflex.
 - **Avoid 2PC across Kafka and the DB.** Prefer the transactional outbox; if you must chain, understand it does not give atomicity.
 - **Order commits correctly.** DB commit before offset commit (outbox); business-transaction commit before offset commit (idempotent consumer). Wrong order = data loss.

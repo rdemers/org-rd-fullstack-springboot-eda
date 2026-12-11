@@ -35,7 +35,7 @@ Les partitions d'un topic sont l'unité fondamentale du parallélisme et de l'é
 - Les consommateurs d'un même groupe divisent les partitions entre eux, les traitant en parallèle.
 - L'ordre est garanti uniquement au sein d'une seule partition, jamais entre les partitions.
 
-La partition dans laquelle est acheminé un enregistrement est déterminée par sa clé de partition. Les enregistrements partageant une même clé sont toujours routés vers la même partition, ce qui garantit la préservation de leur ordre. En revanche, les enregistrements sans clé sont répartis par le producteur entre les partitions disponibles, généralement à l'aide d'une stratégie de type *round-robin* ou *sticky batching*.
+La partition dans laquelle est acheminé un enregistrement est déterminée par sa clé de partition. Les enregistrements partageant une même clé sont toujours routés vers la même partition, ce qui garantit la préservation de leur ordre. En revanche, les enregistrements sans clé sont répartis par le partitionneur par défaut du producteur qui, depuis Kafka 2.4, est *sticky* (KIP-480, raffiné par KIP-794) : il remplit un lot pour une partition avant de passer à la suivante, de sorte qu'une rafale d'enregistrements sans clé peut aboutir sur très peu de partitions. Fournissez un numéro de partition explicite lorsqu'une répartition uniforme importe (comme le fait ce sandbox).
 
 ```mermaid
 flowchart LR
@@ -54,19 +54,19 @@ Le producteur détermine la partition de destination en appliquant les règles d
 | Appel du producteur             | Sélection de la partition          | Résultat sur l'ordre                                       |
 | ------------------------------- | ---------------------------------- | ---------------------------------------------------------- |
 | Numéro de partition explicite   | Cette partition, telle quelle      | Ordre garanti uniquement dans cette partition              |
-| Enregistrement avec une **clé** | `hash(clé) % nombrePartitions`     | Tous les enregistrements d'une même clé demeurent ordonnés |
-| Enregistrement **sans clé**     | *Round-robin* ou *sticky batching* | Aucun ordre garanti par entité                             |
+| Enregistrement avec une **clé** | `murmur2(clé) % nombrePartitions`  | Tous les enregistrements d'une même clé demeurent ordonnés |
+| Enregistrement **sans clé**     | Partitionneur *sticky* (lot par lot, KIP-480/KIP-794) | Aucun ordre garanti par entité                             |
 
 Le partitionnement par clé (hachage de la clé) est le mécanisme standard permettant d'acheminer tous les événements d'une même entité vers une seule partition, ce qui préserve leur ordre de traitement.
 
 En contrepartie, la clé doit être suffisamment répartie. Une clé de faible cardinalité ou fortement déséquilibrée (par exemple une constante ou un champ `pays` dont une valeur est largement dominante) concentre le trafic sur un petit nombre de **partitions chaudes** (*hot partitions*). Ce déséquilibre limite le débit global, peu importe le nombre de partitions ou de consommateurs que vous ajoutez.
 
 ```java
-// Publication avec clé : hash(key) % partitionCount décide la partition.
+// Publication avec clé : murmur2(key) % partitionCount décide la partition.
 ops.send(topic, key, payload);    // même clé  -> même partition -> ordonnée
 
-// Publication sans clé : le producteur disperse les enregistrements.
-ops.send(topic, payload);         // pas de clé -> round-robin -> pas d'ordre
+// Publication sans clé : le partitionneur sticky disperse les enregistrements lot par lot.
+ops.send(topic, payload);         // pas de clé -> sticky      -> pas d'ordre
 ```
 
 ## Garanties d'ordre et sémantique métier
@@ -107,7 +107,7 @@ flowchart TB
         p0[(p0)]; p1[(p1)]; p2[(p2)]; p3[(p3)]
         p4[(p4)]; p5[(p5)]; p6[(p6)]; p7[(p7)]
     end
-    subgraph Group["Groupe de consommateurs, concurrence = 3"]
+    subgraph Group["Groupe de consommateurs, concurrence = 3 (exemple)"]
         t0[Thread 0]; t1[Thread 1]; t2[Thread 2]
     end
     p0 --> t0; p3 --> t0; p6 --> t0
@@ -166,41 +166,49 @@ Considérez les topics comme des **contrats intentionnels** plutôt que comme de
 
 Ce sandbox est conçu pour vous laisser *voir* ces effets plutôt que juste les lire. Le pipeline publie les enregistrements d'inventaire `Request` sur un seul topic de traitement et les consomme, avec un toggle d'interface utilisateur contrôlant si les enregistrements utilisent une clé.
 
-- **Avec clé vs Sans clé est un toggle d'exécution.** [`PipelineContext`](../../src/main/java/org/rd/fullstack/springbooteda/dto/PipelineContext.java) porte un flag booléen `key` (par défaut `false`). [`PipelineSrv.publish()`](../../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) le lit et choisit le chemin de publication en conséquence :
+- **Avec clé vs Sans clé est un toggle d'exécution.** [`PipelineContext`](../../src/main/java/org/rd/fullstack/springbooteda/dto/PipelineContext.java) porte un flag booléen `key` (par défaut `true`). [`PipelineSrv.publish()`](../../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) lit le contexte une seule fois et choisit la stratégie de partitionnement en conséquence :
 
   ```java
-  final boolean useKey = Boolean.TRUE.equals(getPipelineContext().getKey());
-  // ...
-  if (useKey)
-      ops.send(KafkaConstants.CST_TOPIC_KAFKA_REQ, message.getKey(), message.getValue());
-  else
-      ops.send(KafkaConstants.CST_TOPIC_KAFKA_REQ, message.getValue());
+  final boolean useKey = Boolean.TRUE.equals(context.getKey());
+  final int partitionCount = kafkaSandbox.getTopicConfig(target).partitions();
+  template.executeInTransaction(ops -> {
+      int partitionIndex = 0;
+      for (Map.Entry<String, String> outboundMessage : outbound) {
+          final String  key       = useKey ? outboundMessage.getKey() : null;
+          final Integer partition = useKey ? null : (partitionIndex++ % partitionCount);
+          ops.send(new ProducerRecord<>(target, partition, key, outboundMessage.getValue()));
+      }
+      return null;
+  });
   ```
 
-  La clé est l'**ID du produit** (`String.valueOf(request.getProductId())`). Avec le flag activé, toutes les demandes d'un même produit sont hachées vers la même partition, ce qui préserve leur ordre (partitionnement par clé). Sans clé, le producteur disperse les enregistrements entre les partitions (round-robin/sticky) → pas d'ordre par produit. Tous les envois se produisent dans une seule transaction Kafka (`executeInTransaction`), et l'écouteur lit `read_committed`.
+  La clé est l'**ID du produit** (`String.valueOf(request.getProductId())`). Avec le flag activé, toutes les demandes d'un même produit sont hachées vers la même partition, ce qui préserve leur ordre (partitionnement par clé). Sans clé, l'enregistrement est envoyé **sans clé et avec un numéro de partition explicite**, calculé en round-robin sur le nombre de partitions du topic. C'est voulu : comme tout le lot est envoyé dans **une seule** transaction Kafka (une seule fenêtre de lot), le partitionneur sticky par défaut placerait sinon tous les enregistrements sans clé sur *une seule* partition, sérialisant silencieusement le traitement sur un seul thread d'écoute et masquant les anomalies de concurrence que le sandbox veut justement exposer. Le topic cible est `APP-Kafka-Requests` (chemin direct) ou `APP-Flink-requests` lorsque l'option `flink` est activée. L'écouteur (et la source Flink) lisent avec `isolation.level=read_committed`.
 
-- **Un topic de traitement unique et focalisé.** Le pipeline utilise un topic, `APP-Kafka-Requests` (`CST_TOPIC_KAFKA_REQ` dans [`KafkaConstants`](../../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaConstants.java)), avec un topic associé dead-letter `-dlt`. Un topic séparé existe pour la partie Flink (`APP-Flink-requests`, `CST_TOPIC_FLINK_REQ`, avec aussi un compagnon `-dlt`). C'est un layout penchant vers une solution de type Thin pipe : chaque topic a un objectif clair et un contrat plutôt que de multiplexer des types d'événements non-liés.
+- **Un topic de traitement unique et focalisé par chemin.** Le chemin direct utilise `APP-Kafka-Requests` (`CST_TOPIC_KAFKA_REQ` dans [`Constants`](../../src/main/java/org/rd/fullstack/springbooteda/util/Constants.java)), avec un topic dead-letter associé `APP-Kafka-Requests-dlt`. Un topic séparé existe pour le chemin Flink (`APP-Flink-requests`, `CST_TOPIC_FLINK_REQ`, avec aussi un compagnon `-dlt`). C'est un layout penchant vers une solution de type Thin pipe : chaque topic a un objectif clair et un contrat plutôt que de multiplexer des types d'événements non liés.
 
-- **Le nombre de partitions vs la concurrence est explicite et plafonné.** Dans [`KafkaConfig`](../../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java), le topic du processeur est créé avec **8 partitions**, et la fabrique d'écouteurs définit la `concurrency` du conteneur à partir de la config du sandbox :
+- **Le nombre de partitions vs la concurrence est explicite.** Dans [`KafkaConfig`](../../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java), les deux topics sont créés avec **8 partitions** (`KafkaConstants.CST_NBR_TOPICS_PARTITIONS`) et 1 réplique, et la fabrique d'écouteurs définit la `concurrency` du conteneur à partir de la config du sandbox :
 
   ```java
   factory.setConcurrency(kafkaSandbox().getCfg().concurrency());
   ```
 
-  [`KafkaSandbox`](../../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) avertit quand la concurrence demandée dépasse le nombre de partitions, car les threads excédentaires ne recevraient jamais une partition — le plafond `min(partitions, concurrence)` en action. Le niveau de concurrence par défaut est défini par la constante CST_NBR_CONCURRENCY dans le projet.
+  La valeur provient de `org.rd.fullstack.springbooteda.kafka.sandbox.concurrency` dans `application.yml` (**8** par défaut, soit un thread par partition); la valeur de repli du builder est `KafkaConstants.CST_NBR_CONCURRENCY_DEFAULT` (3). [`KafkaSandbox`](../../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) journalise un avertissement lorsqu'un écouteur qu'il construit lui-même (`setupMessageListener(...)` / `setupShareMessageListener(...)`) demande plus de threads qu'il n'y a de partitions — le plafond `min(partitions, concurrence)` en action.
 
-- **La vue d'ensemble consommateur montre les effets de l'ordre.** [`KafkaPipelineListener.listen(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) enregistre le topic, la partition et le décalage pour chaque enregistrement, afin que vous puissiez observer comment la publication avec clé vs sans clé change quelle partition les enregistrements d'un produit donné aboutissent, et comment cela interagit avec la concurrence configurée. Le traitement est délégué à [`PipelineSrv.handle(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java) dans sa propre transaction.
+- **La vue d'ensemble consommateur montre les effets de l'ordre.** [`KafkaPipelineListener.listen(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/KafkaPipelineListener.java) journalise (niveau DEBUG) le topic, la partition et le décalage de chaque enregistrement, afin que vous puissiez observer sur quelle partition aboutissent les enregistrements d'un produit donné avec ou sans clé, et comment cela interagit avec la concurrence configurée. Le traitement est délégué à [`PipelineSrv.handle(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/PipelineSrv.java), qui prend un verrou Hazelcast par client puis appelle [`ProcessorSrv.process(...)`](../../src/main/java/org/rd/fullstack/springbooteda/srv/ProcessorSrv.java) dans sa propre transaction JPA.
+
+- **Protocole de rééquilibrage.** Chaque consommateur construit par le sandbox (y compris la fabrique du `@KafkaListener`) définit `group.protocol=consumer`, soit le protocole de rééquilibrage piloté par le broker de **KIP-848**. Voir [KIP Kafka utilisés par ce projet](./kip_kafka.md).
 
 ```mermaid
 flowchart LR
     UI[UI: flag key] --> PC[PipelineContext.key]
     PC --> Pub[PipelineSrv.publish]
-    Pub -->|useKey = true| K[send topic, productId, payload]
-    Pub -->|useKey = false| NK[send topic, payload]
+    Pub -->|useKey = true| K[send topic, key=productId, partition=null]
+    Pub -->|useKey = false| NK[send topic, key=null, partition=i % 8]
     K --> T[(APP-Kafka-Requests<br/>8 partitions)]
     NK --> T
-    T --> L[KafkaListener<br/>concurrence = 3]
-    L --> Proc[ProcessorSrv]
+    T --> L[KafkaListener<br/>concurrence = 8]
+    L --> H[PipelineSrv.handle<br/>verrou client Hazelcast]
+    H --> Proc[ProcessorSrv]
 ```
 
 Pour connaître les effets du partitionnement lors de la mise à l'échelle de l'élasticité horizontale et l'arrêt des pods sur EKS, voir la note associée [distribution_scale_et_arret.md](./distribution_scale_et_arret.md).
@@ -217,6 +225,7 @@ Pour connaître les effets du partitionnement lors de la mise à l'échelle de l
 
 **À ne pas faire**
 
+- Ne comptez pas sur le partitionneur par défaut pour répartir uniformément des enregistrements sans clé envoyés dans une même transaction ou fenêtre de lot : il est *sticky*.
 - Ne supposez pas qu'une clé garantit un ordre global : elle garantit uniquement l'ordre des événements au sein d'une même partition.
 - Ne choisissez pas une clé de faible cardinalité ou fortement déséquilibrée : elle créera des **partitions chaudes** et limitera le débit global.
 - N'espérez pas augmenter le débit en ajoutant davantage de threads consommateurs que de partitions : les threads excédentaires resteront inactifs.

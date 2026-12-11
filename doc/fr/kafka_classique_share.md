@@ -12,6 +12,7 @@
 - [Nouvelle approche : Share Group (KIP-932)](#nouvelle-approche--share-group-kip-932)
 - [Tableau comparatif](#tableau-comparatif)
 - [Impacts sur l&#39;architecture EDA](#impacts-sur-larchitecture-eda)
+- [Comment ce projet l'applique](#comment-ce-projet-lapplique)
 - [Synthèse architecturale](#synthèse-architecturale)
 
 ## **Consommateur**
@@ -31,7 +32,7 @@ Une partition est attribuée à un seul consommateur à la fois au sein du group
 - Le parallélisme est limité par le nombre de partitions.
 - L'ordre des messages est préservé au niveau de la lecture d'une partition.
 - La progression est suivie à l'aide des offsets validés.
-- Un rééquilibrage peut être nécessaire lorsque la répartition des consommateurs change.
+- Un rééquilibrage peut être nécessaire lorsque la répartition des consommateurs change. Depuis Kafka 4.0, le protocole consumer de **KIP-848** (`group.protocol=consumer`, utilisé par ce projet) le rend coordonné par le broker et incrémental; le protocole historique **classic** reste le défaut côté client.
 
 Ce modèle convient particulièrement aux traitements qui exigent un ordre de lecture prévisible, aux projections d'états métier et aux applications de traitement de flux.
 
@@ -46,7 +47,9 @@ Plusieurs consommateurs peuvent traiter des messages provenant de la même parti
 - L'ordre global de traitement des messages n'est plus garanti, même à l'intérieur d'une partition.
 - Chaque message possède son propre état de traitement.
 - Les échecs peuvent entraîner une redistribution individuelle des messages.
-- Kafka comptabilise les tentatives de livraison afin de limiter les reprises infinies.
+- Kafka comptabilise les tentatives de livraison afin de limiter les reprises infinies (`group.share.delivery.count.limit`, 5 par défaut); chaque message acquis est protégé par un verrou d'acquisition (`group.share.record.lock.duration.ms`, 30 s par défaut).
+- Chaque message est acquitté individuellement : `ACCEPT`, `RELEASE` (relivrer), `REJECT` (archiver) et, depuis Kafka 4.2, `RENEW` pour prolonger le verrou (KIP-1222).
+- La position de départ est une **configuration de groupe** (`share.auto.offset.reset`, `latest` par défaut) définie par l'API Admin, et non une propriété du consommateur.
 
 Cette approche rapproche Kafka d'un modèle de file de travaux, sans transformer ses topics en files de messages traditionnelles.
 
@@ -60,7 +63,9 @@ Cette approche rapproche Kafka d'un modèle de file de travaux, sans transformer
 | Ordre de lecture           | Garanti par partition                     | Non garanti entre les lots                   |
 | Suivi de la progression    | Validation des offsets                    | Acquittement individuel                      |
 | Gestion des échecs        | Relecture depuis les offsets non validés | Relivraison des messages non acquittés      |
-| Messages problématiques   | Gestion au niveau de l'application        | Compteur de tentatives et archivage          |
+| Messages problématiques   | Gestion au niveau de l'application (DLT)  | Compteur de tentatives et archivage; DLQ côté broker depuis Kafka 4.4 (KIP-1191) |
+| Rééquilibrage             | KIP-848 (ou classic)                      | Aucune affectation de partitions à rééquilibrer |
+| Stockage de la progression | `__consumer_offsets`                     | `__share_group_state`                        |
 | Cas d'utilisation          | Flux ordonnés, états métier            | Travaux indépendants, traitement parallèle |
 
 ## Impacts sur l'architecture EDA
@@ -77,6 +82,15 @@ Exemple : génération de documents, envoi de notifications ou traitement parall
 
 Un point important : **le Share Group ne supprime pas le besoin d'idempotence**. La livraison reste de type *at-least-once*. Une panne après le commit métier, mais avant l'acquittement Kafka, peut entraîner une nouvelle livraison du message.
 
+## Comment ce projet l'applique
+
+- **Le pipeline métier utilise un consumer group** (`APP-Topic-Group`, protocole KIP-848) : avec l'option `key` activée, l'ordre par produit fait partie de l'invariant d'inventaire, ce qu'un share group ne peut pas garantir.
+- **Les share groups sont câblés et testés.** [`config/KafkaConfig`](../../src/main/java/org/rd/fullstack/springbooteda/config/KafkaConfig.java) déclare une `shareKafkaListenerContainerFactory` (`ShareAckMode.MANUAL`) et [`KafkaSandbox`](../../src/main/java/org/rd/fullstack/springbooteda/util/kafka/KafkaSandbox.java) fournit `setupShareMessageListener(...)` et `configureShareGroupOffsetReset(...)`. Les share consumers utilisent `share.acknowledgement.mode=explicit` et `share.acquire.mode=record_limit` (KIP-1206, de sorte que `max.poll.records=10` est une limite stricte). Les tests `T2100_KafkaAuto_UT_Tests` et `T2200_KafkaManuel_UT_Tests` exercent `ACCEPT`, `RELEASE`, `REJECT` et `RENEW`.
+- **DLT des share groups.** Les share groups n'ont pas de DLT avant Kafka 4.4. Le `ShareConsumerRecordRecoverer` du projet copie dans la DLT de son topic un message dont le listener a levé une exception, puis le `REJECT` (`RELEASE` si la copie échoue).
+- **Un seul broker.** Le broker embarqué fixe `share.coordinator.state.topic.replication.factor` et `share.coordinator.state.topic.min.isr` à 1, ce que Kafka exige pour les share groups sur les grappes de moins de 3 brokers.
+
+Détails, versions et recommandations : [KIP Kafka utilisés par ce projet](./kip_kafka.md#kip-932--files-dattente-pour-kafka-share-groups).
+
 ## Synthèse architecturale
 
 > Le **Consumer Group classique** privilégie la cohérence et l'ordre des flux d'événements, avec un parallélisme déterminé par les partitions.
@@ -85,4 +99,4 @@ Un point important : **le Share Group ne supprime pas le besoin d'idempotence**.
 >
 > Les deux modèles sont complémentaires : le premier convient davantage au traitement des événements métier ordonnés, tandis que le second répond aux besoins de traitement concurrent de travaux indépendants.
 
-**Point de vigilance :** les Share Groups sont apparus en accès anticipé dans Kafka 4.0, puis en préversion dans Kafka 4.1. Avant une adoption en production, il faut vérifier la version du cluster, la disponibilité effective de la fonctionnalité et sa prise en charge par la plateforme Kafka utilisée.
+**Point de vigilance :** les Share Groups sont apparus en accès anticipé dans Kafka 4.0, puis en préversion dans Kafka 4.1, et sont **prêts pour la production depuis Kafka 4.2** (ce projet utilise les clients Kafka 4.4 par Spring Boot 4.2). Avant une adoption en production, il faut vérifier la version du broker (≥ 4.2), la prise en charge de la fonctionnalité par la plateforme Kafka gérée utilisée, et si vos outils (suivi du lag, autoscaling) comprennent les share groups.
