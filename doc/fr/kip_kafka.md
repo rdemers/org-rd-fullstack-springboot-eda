@@ -1,6 +1,6 @@
 # KIP Kafka utilisés par ce projet
 
-> Fait partie du **Kafka Engineering Guide** de `org-rd-fullstack-springboot-eda`. Voir le [LISEZ_MOI du projet](./LISEZ_MOI.md). English version: [Kafka KIPs used by this project](../kafka_kips.md).
+> Fait partie du **Kafka Engineering Guide** de `org-rd-fullstack-springboot-eda`. Voir le [LISEZ_MOI du projet](./LISEZ_MOI.md).
 
 **Portée :** les Kafka Improvement Proposals (KIP) sur lesquels ce projet s'appuie réellement, et ceux qui touchent directement les patrons EDA décrits dans ce guide. Pour chaque KIP : ce qu'il change, la version de Kafka à partir de laquelle il est utilisable, où il apparaît dans le code et ce qu'il faut surveiller. Le guide se termine par les écarts et recommandations relevés en confrontant le code à ces KIP.
 
